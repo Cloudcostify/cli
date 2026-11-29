@@ -164,8 +164,25 @@ class Program
                 logger.LogInformation("Markdown report written to {Path}", markdownPath);
             }
 
-            logger.LogInformation("Cost estimation completed successfully");
-            return 0;
+            // ── Machine-readable JSON report and opt-in CI exit policy ─────────
+            var ciOptions = CiOptions.Parse(args);
+
+            if (!string.IsNullOrEmpty(ciOptions.JsonOutputPath))
+            {
+                var jsonReport = new JsonReportGenerator().Generate(costEstimate, provider.Name, effectiveBudget);
+                await File.WriteAllTextAsync(ciOptions.JsonOutputPath, jsonReport);
+                logger.LogInformation("JSON report written to {Path}", ciOptions.JsonOutputPath);
+            }
+
+            var exitCode = ExitPolicy.Evaluate(costEstimate, effectiveBudget, ciOptions);
+            if (exitCode == ExitPolicy.BudgetExceededExitCode)
+                logger.LogWarning("Failing the run: the monthly estimate exceeds the budget (--fail-on-budget).");
+            else if (exitCode == ExitPolicy.UnsupportedExitCode)
+                logger.LogWarning("Failing the run: some resources could not be priced (--fail-on-unsupported).");
+            else
+                logger.LogInformation("Cost estimation completed successfully");
+
+            return exitCode;
         }
         catch (Exception ex)
         {

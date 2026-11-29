@@ -653,6 +653,9 @@ public static class ConsoleRenderer
         table.AddRow(new Markup($"[{NeonCyan}]  --directory[/] [dim]<path>[/]"),            new Markup($"[{LightGrey}]Working directory[/]  [dim](default: current)[/]"));
         table.AddRow(new Markup($"[{NeonCyan}]  --budget[/] [dim]<usd>[/]"),               new Markup($"[{LightGrey}]Maximum monthly cost in USD. Sets [/][white]BUDGET_EXCEEDED[/][{LightGrey}] in GitHub Actions when exceeded.[/]"));
         table.AddRow(new Markup($"[{NeonCyan}]  --out-markdown[/] [dim]<path>[/]"),         new Markup($"[{LightGrey}]Write a Markdown summary report to[/] [white]<path>[/] [dim](e.g. cost-report.md)[/]"));
+        table.AddRow(new Markup($"[{NeonCyan}]  --out-json[/] [dim]<path>[/]"),             new Markup($"[{LightGrey}]Write a versioned machine-readable JSON report to[/] [white]<path>[/]"));
+        table.AddRow(new Markup($"[{NeonCyan}]  --fail-on-budget[/]"),                      new Markup($"[{LightGrey}]Exit with code[/] [white]2[/][{LightGrey}] when the monthly estimate exceeds the budget[/]"));
+        table.AddRow(new Markup($"[{NeonCyan}]  --fail-on-unsupported[/]"),                 new Markup($"[{LightGrey}]Exit with code[/] [white]3[/][{LightGrey}] when any resource could not be priced[/]"));
         table.AddRow(new Markup($"[{NeonCyan}]  --help[/][dim],[/] [{NeonCyan}]-h[/]"),     new Markup($"[{LightGrey}]Show this help message[/]"));
         table.AddEmptyRow();
 
