@@ -19,6 +19,7 @@ public class MarkdownReportGenerator
     /// <param name="budget">Optional monthly budget limit used for the status indicator.</param>
     public string Generate(CostEstimateResponseModel estimate, decimal? budget)
     {
+        _currency        = estimate.currency;
         var delta        = estimate.Delta;
         var monthlyCost  = estimate.aggregateCosts.PerMonth;
         var budgetLimit  = budget;
@@ -189,8 +190,10 @@ public class MarkdownReportGenerator
             : "No resource changes detected";
     }
 
-    private static string Usd(decimal amount) =>
-        $"${amount.ToString("N2", UsCulture)}";
+    [ThreadStatic]
+    private static string? _currency;
+
+    private static string Usd(decimal amount) => CurrencyCode.Format(amount, _currency);
 
     /// <summary>Escapes Markdown pipe characters inside table cell values.</summary>
     private static string Escape(string? value) =>

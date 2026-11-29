@@ -1,3 +1,4 @@
+using CostEstimationCli.Services;
 using CostEstimationCli.Configuration;
 using CostEstimationCli.Models;
 using CostEstimationCli.Services.Providers;
@@ -120,6 +121,8 @@ public static class ConsoleRenderer
 
     public static void RenderResults(CostEstimateResponseModel estimate, decimal? budget = null)
     {
+        ActiveCurrency = estimate.currency;
+
         // Begin recording terminal output for HTML CI/CD artefact export
         AnsiConsole.Record();
 
@@ -651,7 +654,8 @@ public static class ConsoleRenderer
         table.AddRow(new Markup($"[bold {LightGrey}]OPTIONS[/]"), new Markup(""));
         table.AddRow(new Markup($"[{NeonCyan}]  --provider[/] [dim]<name>[/]"),             new Markup($"[{LightGrey}]IaC provider:[/]  [white]pulumi[/]  [white]bicep[/]  [white]cdk[/]"));
         table.AddRow(new Markup($"[{NeonCyan}]  --directory[/] [dim]<path>[/]"),            new Markup($"[{LightGrey}]Working directory[/]  [dim](default: current)[/]"));
-        table.AddRow(new Markup($"[{NeonCyan}]  --budget[/] [dim]<usd>[/]"),               new Markup($"[{LightGrey}]Maximum monthly cost in USD. Sets [/][white]BUDGET_EXCEEDED[/][{LightGrey}] in GitHub Actions when exceeded.[/]"));
+        table.AddRow(new Markup($"[{NeonCyan}]  --budget[/] [dim]<amount>[/]"),            new Markup($"[{LightGrey}]Maximum monthly cost in the estimate currency (USD unless --currency is set). Sets [/][white]BUDGET_EXCEEDED[/][{LightGrey}] in GitHub Actions when exceeded.[/]"));
+        table.AddRow(new Markup($"[{NeonCyan}]  --currency[/] [dim]<code>[/]"),            new Markup($"[{LightGrey}]Price in this ISO-4217 currency, e.g.[/] [white]DKK[/] [dim](env: CLOUDCOSTIFY_CURRENCY)[/]"));
         table.AddRow(new Markup($"[{NeonCyan}]  --out-markdown[/] [dim]<path>[/]"),         new Markup($"[{LightGrey}]Write a Markdown summary report to[/] [white]<path>[/] [dim](e.g. cost-report.md)[/]"));
         table.AddRow(new Markup($"[{NeonCyan}]  --out-json[/] [dim]<path>[/]"),             new Markup($"[{LightGrey}]Write a versioned machine-readable JSON report to[/] [white]<path>[/]"));
         table.AddRow(new Markup($"[{NeonCyan}]  --fail-on-budget[/]"),                      new Markup($"[{LightGrey}]Exit with code[/] [white]2[/][{LightGrey}] when the monthly estimate exceeds the budget[/]"));
@@ -702,5 +706,8 @@ public static class ConsoleRenderer
     }
 
     private static string FormatCurrencyPlain(decimal amount) =>
-        $"${amount.ToString("N2", UsCulture)}";
+        CurrencyCode.Format(amount, ActiveCurrency);
+
+    /// <summary>Currency of the estimate being rendered (set by <see cref="RenderResults"/>). Null or USD keeps the dollar format.</summary>
+    private static string? ActiveCurrency { get; set; }
 }

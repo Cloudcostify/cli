@@ -17,7 +17,18 @@ class Program
         {
             var cliArgs = ParseArguments(args);
 
-            var configuration = BuildConfiguration();
+            string? currencyOverride;
+            try
+            {
+                currencyOverride = CurrencyCode.FromArgs(args);
+            }
+            catch (ArgumentException ex)
+            {
+                ConsoleRenderer.RenderError("Invalid currency", ex.Message, "Use a three-letter ISO-4217 code, for example --currency DKK.");
+                return 1;
+            }
+
+            var configuration = BuildConfiguration(currencyOverride);
 
             var pulumiSettings = configuration.GetSection(PulumiSettings.SectionName);
             var isDemoMode = string.Equals(pulumiSettings["DemoMode"], "true", StringComparison.OrdinalIgnoreCase);
@@ -111,6 +122,19 @@ class Program
                     return result;
                 });
 
+            // A budget from the config file is only meaningful in its own currency.
+            if (cliArgs.Budget is null
+                && localConfig?.Budget is { } configuredBudget
+                && !string.IsNullOrWhiteSpace(costEstimate.currency)
+                && !string.Equals(configuredBudget.Currency, costEstimate.currency, StringComparison.OrdinalIgnoreCase))
+            {
+                ConsoleRenderer.RenderError(
+                    "Budget currency mismatch",
+                    $"The configured budget is in {configuredBudget.Currency} but the estimate is in {costEstimate.currency}.",
+                    "Set the budget currency in the config file to match, or request the same currency with --currency.");
+                return ExitPolicy.Error;
+            }
+
             ConsoleRenderer.RenderResults(costEstimate, effectiveBudget);
 
             // ── Feature 1: GitHub Actions modern file-based outputs ────────────
@@ -192,7 +216,7 @@ class Program
     }
 
 
-    private static IConfiguration BuildConfiguration()
+    private static IConfiguration BuildConfiguration(string? currencyOverride = null)
     {
         var builder = new ConfigurationBuilder()
             .SetBasePath(AppContext.BaseDirectory)
@@ -211,6 +235,12 @@ class Program
         var baseUrl = Environment.GetEnvironmentVariable(EnvironmentVariables.CLOUDCOSTIFY_BASE_URL);
         if (!string.IsNullOrEmpty(baseUrl))
             inMemorySettings[$"{CostEstimationSettings.SectionName}:BaseUrl"] = baseUrl;
+
+        // Currency precedence: --currency flag, then CLOUDCOSTIFY_CURRENCY, then configuration.
+        var currency = currencyOverride
+            ?? CurrencyCode.Normalize(Environment.GetEnvironmentVariable(EnvironmentVariables.CLOUDCOSTIFY_CURRENCY));
+        if (currency is not null)
+            inMemorySettings[$"{CostEstimationSettings.SectionName}:Currency"] = currency;
 
         var apiKey = Environment.GetEnvironmentVariable(EnvironmentVariables.CLOUDCOSTIFY_API_KEY);
         if (!string.IsNullOrEmpty(apiKey))

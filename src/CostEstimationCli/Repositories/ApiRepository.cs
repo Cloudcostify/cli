@@ -1,3 +1,4 @@
+using CostEstimationCli.Services;
 using System.Text;
 using CostEstimationCli.Configuration;
 using CostEstimationCli.Models;
@@ -51,8 +52,11 @@ public class ApiRepository : IApiRepository
         {
             _logger.LogInformation("Sending cost estimation request to {BaseUrl}", _settings.BaseUrl);
 
+            var requestedCurrency = CurrencyCode.Normalize(_settings.Currency);
+            var requestUrl = CurrencyCode.WithCurrency(_settings.BaseUrl, requestedCurrency);
+
             var content = new StringContent(pulumiPreviewJson, Encoding.UTF8, "application/json");
-            var response = await _httpClient.PostAsync(_settings.BaseUrl, content, cancellationToken);
+            var response = await _httpClient.PostAsync(requestUrl, content, cancellationToken);
 
             response.EnsureSuccessStatusCode();
 
@@ -62,6 +66,16 @@ public class ApiRepository : IApiRepository
             if (costEstimate == null)
             {
                 throw new InvalidOperationException("Failed to deserialize cost estimate response");
+            }
+
+            // Fail closed: never show amounts in a currency other than the one requested.
+            if (requestedCurrency is not null
+                && !string.Equals(costEstimate.currency, requestedCurrency, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new InvalidOperationException(
+                    $"Requested currency {requestedCurrency} but the API returned " +
+                    $"{(string.IsNullOrWhiteSpace(costEstimate.currency) ? "none" : costEstimate.currency)}; " +
+                    "the pricing service may not support this currency yet.");
             }
 
             _logger.LogInformation("Cost estimation received successfully");
