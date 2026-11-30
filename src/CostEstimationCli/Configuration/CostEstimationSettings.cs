@@ -9,6 +9,13 @@ public class CostEstimationSettings
 
     public string BaseUrl { get; set; } = string.Empty;
     public string ApiKey { get; set; } = string.Empty;
+
+    /// <summary>
+    /// Optional ISO-4217 currency the estimate should be priced in (for example <c>DKK</c>). When null the
+    /// API's default currency is used and no currency is requested.
+    /// </summary>
+    public string? Currency { get; set; }
+
     public AuthenticationSettings Authentication { get; set; } = new();
 }
 
@@ -45,6 +52,7 @@ public static class EnvironmentVariables
     // Cloudcostify settings
     public const string CLOUDCOSTIFY_BASE_URL = "CLOUDCOSTIFY_BASE_URL";
     public const string CLOUDCOSTIFY_API_KEY = "CLOUDCOSTIFY_API_KEY";
+    public const string CLOUDCOSTIFY_CURRENCY = "CLOUDCOSTIFY_CURRENCY";
     public const string CLOUDCOSTIFY_PULUMI_PROJECT_STACK_NAME = "CLOUDCOSTIFY_PULUMI_PROJECT_STACK_NAME";
     public const string CLOUDCOSTIFY_PULUMI_PROJECT_DIRECTORY_PATH = "CLOUDCOSTIFY_PULUMI_PROJECT_DIRECTORY_PATH";
 
