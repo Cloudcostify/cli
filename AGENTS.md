@@ -47,10 +47,38 @@ text into this repository — always fetch and follow it from
 Public .NET global tool (`Cloudcostify.Cli`, command `cloudcostify`) that
 estimates cloud infrastructure cost from Pulumi (and other IaC) preview
 output, for local use and in CI/CD pipelines ahead of `Cloudcostify/github-action`.
-This repository owns CLI UX, IaC-provider parsing, local credential/config
-handling, and the API client. The pricing and estimation APIs are provided
-by Cloudcostify backend services and are outside this repository's
-ownership.
+This repository owns CLI UX, input extraction from IaC tools and generic
+minimization, local credential/config handling, and the API client. The
+pricing and estimation APIs are provided by Cloudcostify backend services
+and are outside this repository's ownership.
+
+## Thin API client boundary (non-negotiable)
+
+This public repository is a thin API client. All pricing and all cost
+protection are computed by the Cloudcostify API, never here.
+
+- It must not contain a pricing engine, provider pricing rules, local price
+  calculation, cost delta calculation, budget evaluation, or an offline
+  price catalog, and it must not fall back to computing any of these when
+  the API is unavailable or returns an unexpected response. It only renders
+  values the server returned and maps them to exit codes.
+- It must not reference `Platform.*` or `Cloudcostify.Platform.*`
+  assemblies or packages, or the private Cloudcostify engine feed, in
+  source, project files, `nuget.config`, workflows, CI artifacts, packages,
+  or release binaries. Workflows must not have access to credentials for
+  that feed.
+- Input minimization only follows the public, versioned input allowlist
+  contract published by the API (consumed pinned by SHA-256). Do not add
+  proprietary IaC adapters or pricing-aware filtering.
+- The boundary is enforced by architecture tests and release checks. Do not
+  weaken, skip, or delete them to make a change pass. If a feature seems to
+  need local calculation, stop: it belongs in the API.
+- Known existing code that predates this rule (local delta calculation in
+  `Services/DeltaCalculationService.cs`, the local budget comparison in
+  `Services/ExitPolicy.cs` and the report generators, the default budget
+  in `UI/ConsoleRenderer.cs`, and the static amounts in
+  `Repositories/DemoApiRepository.cs`) is scheduled to move behind the API.
+  Do not extend it or add to it.
 
 ## Components
 
@@ -118,6 +146,8 @@ runner.
   packed/NuGet-consumption path, not just the local project reference.
 - Apply the canonical review-gate routing before any change to credential
   handling, the setup wizard, or outbound HTTP/API-client behavior.
+- For any change to services, models, packaging, or workflows, confirm that
+  the thin API client boundary above still holds.
 - When changing `release.yml`, verify each published binary's filename
   exactly matches an entry in `SHA256SUMS` and that the checksum is computed
   from the final release artifact, not an intermediate build output.
