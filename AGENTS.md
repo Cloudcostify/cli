@@ -138,6 +138,34 @@ runner.
 - Code that shells out to or parses third-party IaC tool output (Pulumi
   Automation API, Bicep) — treat that output as untrusted input.
 
+## Security controls: production-path verification (mandatory)
+
+- A security control is not implemented merely because its class, helper,
+  configuration, or isolated unit tests exist. Trace the actual production
+  entry point, composition root and every relevant call path to the protected
+  boundary. Verify that the control is registered, invoked and cannot be
+  bypassed by alternate commands, providers, retries, or secondary requests.
+- For outbound API requests, enforce input minimization at the transport
+  boundary using the approved versioned allowlist. Reject malformed, unknown
+  or unverifiable input where safe projection is not possible. Never fall
+  back to sending raw IaC state, secrets, or unminimized payloads. Treat
+  unknown fields and nested values as untrusted; a denylist or masking alone
+  is not a security boundary.
+- Add automated integration tests that exercise the real CLI composition and
+  production request pipeline with a fake HTTP transport. Inspect the actual
+  serialized outgoing request, not just a helper's return value. Use synthetic
+  sensitive markers in nested and unknown fields and assert that they cannot
+  reach requests, diagnostics, reports, or logs. Cover all relevant outbound
+  paths and verify that failures prevent transmission.
+- For each security-critical control, include negative and bypass regression
+  tests that demonstrably fail if the control is removed or disconnected.
+  Run these tests in CI; isolated helper tests are supplementary, not a
+  substitute for production-path evidence.
+- Before marking security work complete, record the verified entry points,
+  boundary, wiring, negative tests and CI evidence in the review. Missing
+  wiring or missing production-path evidence is a blocking review finding.
+  Never use real credentials or transmit sensitive test data to a live API.
+
 ## Required verification
 
 - `dotnet build` and `dotnet test` (as above) for any change.
