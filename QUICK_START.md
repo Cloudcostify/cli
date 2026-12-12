@@ -30,10 +30,13 @@ Rediger `src/CostEstimationCli/appsettings.Development.json`:
 {
   "CostEstimation": {
     "BaseUrl": "http://localhost:5178/api/cost-estimates",  // ← Din API
+    "AllowInsecureLoopbackHttp": true,
     "ApiKey": "demo-key"
   }
 }
 ```
+
+CLI'en kræver HTTPS. Ukrypteret HTTP accepteres kun mod `localhost`/loopback og kun med `AllowInsecureLoopbackHttp: true` (kun lokal udvikling). URL'er med indlejrede credentials (`user:pass@`) afvises.
 
 ## Se Output
 
