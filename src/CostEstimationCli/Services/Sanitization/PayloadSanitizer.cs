@@ -5,550 +5,405 @@ using System.Text.RegularExpressions;
 namespace CostEstimationCli.Services.Sanitization;
 
 /// <summary>
-/// Two-pass sanitizer that anonymises sensitive data in IaC deployment JSON
-/// while preserving the structural dependency graph and all pricing metadata.
-///
-/// <para>
-/// <b>Pass 1 – Discovery:</b> Scans every string value in the document to
-/// build two deterministic lookup maps:
-/// <list type="bullet">
-///   <item>
-///     <b>URN map</b> — each unique Pulumi URN is assigned a sequential,
-///     type-derived token (e.g.
-///     <c>urn:pulumi:prod::AcmeCorp::azure-native:sql:Database::customer-db</c>
-///     → <c>res-sql-database-01</c>).
-///   </item>
-///   <item>
-///     <b>GUID map</b> — each unique UUID/GUID found in non-URN strings is
-///     assigned a zero-padded generic GUID
-///     (e.g. <c>a1b2c3d4-…</c> → <c>00000000-0000-0000-0000-000000000001</c>).
-///   </item>
-/// </list>
-/// </para>
-///
-/// <para>
-/// <b>Pass 2 – Transformation:</b> Re-traverses the document using three
-/// classification sets to decide how each key/value pair is treated:
-/// <list type="bullet">
-///   <item>
-///     <b>Pricing whitelist</b> — the entire value subtree is deep-cloned
-///     without modification (location, SKU, vmSize, vCores, count, etc.).
-///   </item>
-///   <item>
-///     <b>Graph / structural keys</b> (<c>urn</c>, <c>parent</c>,
-///     <c>provider</c>, <c>dependencies</c>, <c>propertyDependencies</c>) —
-///     values are replaced via the URN/GUID lookup maps so every edge in the
-///     dependency graph continues to reference the correct anonymous token.
-///   </item>
-///   <item>
-///     <b>Sensitive keys</b> (<c>resourceGroupName</c>, <c>serverName</c>,
-///     <c>adminPassword</c>, etc.) — string values are unconditionally
-///     replaced with <c>[redacted]</c>.
-///   </item>
-/// </list>
-/// Unclassified string leaf values are passed through
-/// <see cref="TransformValue"/> which replaces any embedded GUIDs via the
-/// GUID map and leaves all other strings unchanged.
-/// </para>
+/// The CLI's single sanitization mechanism and the only way a payload leaves it. Builds a NEW document that contains
+/// nothing but explicitly allowlisted, type-checked paths of a Pulumi preview (<c>steps</c>) or stack export
+/// (<c>deployment.resources</c>). Everything else is dropped: outputs, old state, diffs, providers, the stack manifest,
+/// secrets-provider configuration, metadata and any input that is not on the list.
 /// </summary>
+/// <remarks>
+/// The structural allowlist is the control. Rules, applied in this order:
+/// <list type="number">
+/// <item>Only listed paths are copied, and each kept value must match the type of its path (token, location, resource
+/// path, bounded number, bool). A mismatch drops that value; the API then treats the field as missing, which fails
+/// closed. Pulumi secret envelopes and masked <c>"[secret]"</c> values are dropped, also on an allowed path.</item>
+/// <item>Inputs and IDs are only sent for providers the API prices (azure-native, azuread, databricks). Resources of
+/// other providers keep only urn, type and op, so the API can report them as unsupported.</item>
+/// <item>Payloads of any other shape are refused before a request is made.</item>
+/// <item>Defense in depth only: every string that survives the allowlist is also checked against known secret shapes
+/// (token prefixes, JWTs, connection-string keys, PEM headers, long high-entropy strings). A hit refuses the whole
+/// payload; the error names the JSON path, never the value. This heuristic is not what keeps secrets out; the
+/// allowlist is.</item>
+/// </list>
+/// The list is data, not pricing logic: it names only the input paths the estimation API reads (verified against the
+/// API's code and its response parity), so free-text fields the API ignores, such as image publisher, image version
+/// or Kubernetes version, are not sent. Paths are exact, so a dangerous sibling such as
+/// <c>template.containers[].env</c> next to <c>template.containers[].resources.cpu</c> is never copied.
+/// </remarks>
 public sealed class PayloadSanitizer : IPayloadSanitizer
 {
-    // -------------------------------------------------------------------------
-    // Compiled regex — reused for every call
-    // -------------------------------------------------------------------------
+    /// <summary>Pulumi's secret signature key; any object carrying it is a secret value (plaintext or ciphertext).</summary>
+    public const string SecretSignatureKey = "4dabf18193072939515e22adb298388d";
 
-    private static readonly Regex GuidRegex = new(
-        @"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}",
-        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+    private const string MaskedSecret = "[secret]";
 
-    private static readonly JsonSerializerOptions PrettyPrintOptions =
-        new() { WriteIndented = true };
+    private enum Kind { Token, Location, ResourcePath, Number, Bool, PresenceOnly, CountOnly }
 
-    // -------------------------------------------------------------------------
-    // Key classification sets
-    // -------------------------------------------------------------------------
+    private static readonly string[] PricedProviderPrefixes = ["azure-native:", "azuread:", "databricks:"];
 
-    /// <summary>
-    /// Keys whose <em>entire value subtree</em> is preserved verbatim.
-    /// These contain all data the pricing engine needs to produce estimates.
-    /// </summary>
-    private static readonly HashSet<string> PricingWhitelistKeys =
-        new(StringComparer.OrdinalIgnoreCase)
-        {
-            // Non-sensitive structural flags
-            "op", "custom", "type", "__createBeforeDelete",
+    private static readonly HashSet<string> Operations = new(StringComparer.Ordinal)
+    {
+        "same", "create", "update", "delete", "replace", "create-replacement", "delete-replaced", "read",
+        "read-replacement", "refresh", "discard", "discard-replaced", "remove-pending-replace", "import",
+        "import-replacement"
+    };
 
-            // Geography
-            "location",
+    // Exact input paths relative to inputs, with the type every value must have. "[]" marks an array of elements.
+    private static readonly (string Path, Kind Kind)[] InputPaths =
+    [
+        // Placement and identity.
+        ("location", Kind.Location), ("resourceGroupName", Kind.Token), ("__createBeforeDelete", Kind.Bool),
+        ("vmName", Kind.Token), ("vmScaleSetName", Kind.Token), ("containerAppName", Kind.Token),
+        ("publicIpAddressName", Kind.Token), ("loadBalancerName", Kind.Token), ("environmentName", Kind.Token),
+        ("privateZoneName", Kind.Token), ("privateEndpointName", Kind.Token), ("virtualNetworkName", Kind.Token),
+        ("networkSecurityGroupName", Kind.Token), ("resourceName", Kind.Token), ("vaultName", Kind.Token),
+        ("registryName", Kind.Token), ("replicationName", Kind.Token), ("jobName", Kind.Token),
+        ("accountName", Kind.Token), ("subnetName", Kind.Token), ("containerName", Kind.Token),
+        ("queueName", Kind.Token), ("serverName", Kind.Token), ("databaseName", Kind.Token),
+        ("managedInstanceName", Kind.Token),
 
-            // SKU hierarchy — tier / family / capacity live inside this subtree
-            "sku",
+        // SKU and sizing.
+        ("sku.name", Kind.Token), ("sku.tier", Kind.Token), ("sku.capacity", Kind.Number),
+        ("sku.family", Kind.Token), ("sku.size", Kind.Token), ("properties.sku.name", Kind.Token),
+        ("hardwareProfile.vmSize", Kind.Token), ("priority", Kind.Token), ("billingProfile.maxPrice", Kind.Number),
+        ("storageProfile.imageReference.offer", Kind.Token),
+        ("osProfile.linuxConfiguration", Kind.PresenceOnly), ("osProfile.windowsConfiguration", Kind.PresenceOnly),
+        ("virtualMachineProfile.priority", Kind.Token), ("virtualMachineProfile.billingProfile.maxPrice", Kind.Number),
+        ("virtualMachineProfile.storageProfile.imageReference.offer", Kind.Token),
+        ("virtualMachineProfile.osProfile.linuxConfiguration", Kind.PresenceOnly),
+        ("virtualMachineProfile.osProfile.windowsConfiguration", Kind.PresenceOnly),
+        ("agentPoolProfiles[].count", Kind.Number), ("agentPoolProfiles[].name", Kind.Token),
+        ("agentPoolProfiles[].osType", Kind.Token), ("agentPoolProfiles[].vmSize", Kind.Token),
+        ("licenseType", Kind.Token), ("vCores", Kind.Number),
+        ("storageSizeInGB", Kind.Number), ("storageIOps", Kind.Number), ("memorySizeInGB", Kind.Number),
+        ("zoneRedundant", Kind.Bool), ("requestedBackupStorageRedundancy", Kind.Token),
+        ("isGeneralPurposeV2", Kind.Bool), ("estimatedBillablePitrBackupStorageInGB", Kind.Number),
+        ("estimatedLtrBackupStorageInGB", Kind.Number),
 
-            // Compute
-            "vmSize", "hardwareProfile",
+        // Networking.
+        ("publicIPAllocationMethod", Kind.Token), ("publicIPAddressVersion", Kind.Token),
+        ("loadBalancingRules", Kind.CountOnly), ("outboundRules", Kind.CountOnly),
+        ("serviceEndpoints[].service", Kind.Token), ("privateLinkServiceConnections[].groupIds", Kind.Token),
 
-            // Database / managed instance sizing
-            "vCores", "storageSizeInGB", "memorySizeInGB", "storageIOps",
-            "isGeneralPurposeV2", "zoneRedundant", "licenseType",
-            "requestedBackupStorageRedundancy",
-            "estimatedBillablePitrBackupStorageInGB",
-            "estimatedLtrBackupStorageInGB",
+        // Container Apps.
+        ("vnetConfiguration.infrastructureSubnetId", Kind.ResourcePath), ("vnetConfiguration.internal", Kind.Bool),
+        ("plannedMaintenanceEnabled", Kind.Bool), ("workloadProfiles[].workloadProfileType", Kind.Token),
+        ("privateEndpointConnections", Kind.CountOnly), ("workloadProfileName", Kind.Token),
+        ("template.containers[].resources.cpu", Kind.Number), ("template.containers[].resources.memory", Kind.Token),
+        ("template.scale.minReplicas", Kind.Number), ("template.scale.maxReplicas", Kind.Number),
+        ("configuration.triggerType", Kind.Token), ("configuration.replicaTimeout", Kind.Number),
+        ("configuration.replicaRetryLimit", Kind.Number),
+        ("configuration.manualTriggerConfig.parallelism", Kind.Number),
+        ("configuration.scheduleTriggerConfig.parallelism", Kind.Number),
+        ("configuration.eventTriggerConfig.parallelism", Kind.Number),
 
-            // Kubernetes / AKS — recurse into agentPoolProfiles so node-pool
-            // names are redacted while sizing fields remain available.
-            "count", "nodeCount", "kubernetesVersion", "osType",
+        // Storage.
+        ("accessTier", Kind.Token), ("kind", Kind.Token),
 
-            // VM scheduling
-            "priority",
+        // Databricks Lakebase.
+        ("projectId", Kind.Token), ("name", Kind.Token), ("parent", Kind.ResourcePath), ("branchId", Kind.Token),
+        ("endpointId", Kind.Token), ("databaseId", Kind.Token), ("providerConfig.workspaceId", Kind.ResourcePath),
+        ("autoscaling.minCu", Kind.Number), ("autoscaling.maxCu", Kind.Number),
+        ("autoscaling.suspendAfterMinutes", Kind.Number),
+        ("spec.disabled", Kind.Bool), ("spec.group.min", Kind.Number), ("spec.group.max", Kind.Number),
+        .. LakebaseEndpointSettings("spec"), .. LakebaseEndpointSettings("spec.defaultEndpointSettings"),
+        .. LakebaseEndpointSettings("initialEndpointSpec"),
+        ("initialEndpointSpec.group.min", Kind.Number), ("initialEndpointSpec.group.max", Kind.Number)
+    ];
 
-            // OS image — offer/publisher/sku/version determine OS pricing
-            "imageReference", "offer", "publisher", "version",
+    private static IEnumerable<(string, Kind)> LakebaseEndpointSettings(string prefix) =>
+    [
+        ($"{prefix}.autoscalingLimitMinCu", Kind.Number), ($"{prefix}.autoscalingLimitMaxCu", Kind.Number),
+        ($"{prefix}.noSuspension", Kind.Bool), ($"{prefix}.suspendTimeoutDuration", Kind.Token)
+    ];
 
-            // Disk storage tier
-            "createOption", "managedDisk", "storageAccountType",
+    private static readonly PathNode InputTree = PathNode.Build(InputPaths);
 
-            // OS configuration blocks (signal OS type; contain no secrets at
-            // this nesting level when linuxConfiguration / windowsConfiguration
-            // are the keys)
-            "linuxConfiguration", "windowsConfiguration",
-            "enableAutomaticUpdates", "provisionVMAgent",
-            "patchSettings", "assessmentMode",
-        };
+    private static readonly Regex TokenShape = new("^[A-Za-z0-9][A-Za-z0-9._-]{0,99}\\z", RegexOptions.CultureInvariant);
+    private static readonly Regex LocationShape = new("^[A-Za-z][A-Za-z0-9 ]{0,63}\\z", RegexOptions.CultureInvariant);
+    private static readonly Regex PathShape = new("^/?[A-Za-z0-9._()-]+(/[A-Za-z0-9._()-]+){0,40}\\z", RegexOptions.CultureInvariant);
+    private static readonly Regex TypeShape = new("^[A-Za-z0-9][A-Za-z0-9:/._-]{0,199}\\z", RegexOptions.CultureInvariant);
+    private static readonly Regex GuidShape = new("^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\\z", RegexOptions.CultureInvariant);
+    private static readonly Regex ArmIdShape = new("^/subscriptions/[^/]+(/[^/]+)*\\z", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
+    private static readonly Regex LakebaseIdShape = new("^projects/[^/]+(/[^/]+)*\\z", RegexOptions.CultureInvariant);
+    private static readonly Regex EntraIdShape = new("^(/?[A-Za-z]+/)?[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\\z", RegexOptions.CultureInvariant);
 
-    /// <summary>
-    /// Keys whose string values are always replaced with <c>[redacted]</c>.
-    /// </summary>
-    private static readonly HashSet<string> SensitiveKeys =
-        new(StringComparer.OrdinalIgnoreCase)
-        {
-            "resourceGroupName",
-            "serverName",
-            "databaseName",
-            "managedInstanceName",
-            "resourceName",
-            "computerName",
-            "vmName",
-            "vmScaleSetName",
-            "dnsPrefix",
-            "adminPassword",
-            "adminUsername",
-            // "name" covers agent-pool names, OS-disk names, etc.
-            // sku.name is safe because the whole "sku" subtree is whitelisted
-            // and is therefore never recursed into.
-            "name",
-        };
+    private static readonly Regex SecretShape = new(
+        "^(gh[pousr]_|github_pat_|glpat-|xox[abprs]-|AKIA|ASIA|sk-|sk_live_|rk_live_|AIza|cc_live_|cc_test_)"
+        + "|^eyJ[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\."
+        + "|(AccountKey|SharedAccessKey|SharedAccessSignature|Password|Pwd|ClientSecret)\\s*="
+        + "|-----BEGIN",
+        RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
 
-    /// <summary>
-    /// Keys that are stripped entirely from the output to reduce payload size.
-    /// These fields carry no pricing or structural information that the
-    /// estimation engine consumes.
-    /// </summary>
-    private static readonly HashSet<string> DroppedKeys =
-        new(StringComparer.OrdinalIgnoreCase)
-        {
-            // Pulumi diff telemetry — always null on preview, and very large
-            // on update plans; not consumed by the pricing engine.
-            "detailedDiff",
-        };
+    private static readonly Regex KeyAlphabet = new("^[A-Za-z0-9+/=_-]+\\z", RegexOptions.CultureInvariant);
 
-    /// <summary>
-    /// Keys whose string values are URNs that must be mapped through the
-    /// anonymisation lookup table to preserve directed graph edges.
-    /// </summary>
-    private static readonly HashSet<string> GraphUrnKeys =
-        new(StringComparer.OrdinalIgnoreCase)
-        {
-            "urn", "parent", "provider",
-        };
+    /// <summary>Thrown when a payload is not a Pulumi preview or stack export. Nothing is sent.</summary>
+    public class UnsupportedPayloadException(string message) : InvalidOperationException(message);
 
-    // -------------------------------------------------------------------------
-    // Public API
-    // -------------------------------------------------------------------------
+    /// <summary>Thrown when an otherwise allowed value looks like a secret. The message names the path only.</summary>
+    public sealed class SecretValueException(string path)
+        : UnsupportedPayloadException($"A value at '{path}' looks like a secret; nothing was sent.")
+    {
+        public string Path { get; } = path;
+    }
 
-    /// <inheritdoc />
     public string Sanitize(string json)
     {
-        ArgumentException.ThrowIfNullOrWhiteSpace(json);
-
-        var root = JsonNode.Parse(json)
-            ?? throw new ArgumentException("Input JSON parsed to null.", nameof(json));
-
-        // ---- Pass 1: build lookup maps -------------------------------------
-        var urnMap = new Dictionary<string, string>(StringComparer.Ordinal);
-        var guidMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        var typeCounters = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-        var guidCounter = 0;
-
-        CollectIdentifiers(root, urnMap, guidMap, typeCounters, ref guidCounter);
-
-        // ---- Pass 2: transform --------------------------------------------
-        var sanitized = TransformNode(root, parentKey: null, urnMap, guidMap);
-
-        return sanitized?.ToJsonString(PrettyPrintOptions) ?? "{}";
-    }
-
-    // =========================================================================
-    // Pass 1 — Identifier Discovery
-    // =========================================================================
-
-    private static void CollectIdentifiers(
-        JsonNode? node,
-        Dictionary<string, string> urnMap,
-        Dictionary<string, string> guidMap,
-        Dictionary<string, int> typeCounters,
-        ref int guidCounter)
-    {
-        switch (node)
+        JsonNode? root;
+        try
         {
-            case JsonObject obj:
-                foreach (var kv in obj)
-                    CollectIdentifiers(kv.Value, urnMap, guidMap, typeCounters, ref guidCounter);
-                break;
+            root = JsonNode.Parse(json, documentOptions: new JsonDocumentOptions { MaxDepth = 128 });
+        }
+        catch (JsonException)
+        {
+            throw new UnsupportedPayloadException("The infrastructure payload is not valid JSON; nothing was sent.");
+        }
 
-            case JsonArray arr:
-                foreach (var item in arr)
-                    CollectIdentifiers(item, urnMap, guidMap, typeCounters, ref guidCounter);
-                break;
+        if (root is not JsonObject source)
+            throw new UnsupportedPayloadException("The infrastructure payload is not a Pulumi preview or stack export; nothing was sent.");
 
-            case JsonValue val when val.GetValueKind() == JsonValueKind.String:
+        var result = new JsonObject();
+        if (source["config"] is JsonObject config)
+        {
+            var projectedConfig = new JsonObject();
+            if (Checked(config["azure-native:location"], Kind.Location, "$.config['azure-native:location']") is { } location)
+                projectedConfig["azure-native:location"] = location;
+            if (Text(config["azure-native:subscriptionId"], "$.config['azure-native:subscriptionId']") is { } subscription
+                && GuidShape.IsMatch(subscription))
+                projectedConfig["azure-native:subscriptionId"] = subscription;
+            if (projectedConfig.Count > 0)
+                result["config"] = projectedConfig;
+        }
+
+        var shapeRecognized = false;
+        if (source["steps"] is JsonArray steps)
+        {
+            shapeRecognized = true;
+            var projectedSteps = new JsonArray();
+            var index = 0;
+            foreach (var step in steps.OfType<JsonObject>())
             {
-                var str = val.GetValue<string>();
-                if (string.IsNullOrEmpty(str)) break;
-
-                if (str.StartsWith("urn:pulumi:", StringComparison.OrdinalIgnoreCase))
-                {
-                    // Register the full URN once; the entire string is the key.
-                    if (!urnMap.ContainsKey(str))
-                        urnMap[str] = GenerateUrnToken(str, typeCounters);
-                }
-                else
-                {
-                    // Register every GUID found inside non-URN strings so they
-                    // can be replaced in Pass 2 (e.g. subscription IDs used as
-                    // resource-group names or injected via env-vars).
-                    foreach (Match m in GuidRegex.Matches(str))
-                    {
-                        var key = m.Value.ToLowerInvariant();
-                        if (!guidMap.ContainsKey(key))
-                            guidMap[key] = $"00000000-0000-0000-0000-{++guidCounter:D12}";
-                    }
-                }
-                break;
+                var at = $"$.steps[{index++}]";
+                var urn = Urn(step["urn"], $"{at}.urn");
+                if (urn is null || IsPulumiInternalUrn(urn))
+                    continue;
+                var projected = new JsonObject();
+                if (Text(step["op"], $"{at}.op") is { } op && Operations.Contains(op))
+                    projected["op"] = op;
+                projected["urn"] = urn;
+                if (ProjectResource(step["newState"] as JsonObject, $"{at}.newState") is { } state && !IsPulumiInternal(state))
+                    projected["newState"] = state;
+                projectedSteps.Add(projected);
             }
-        }
-    }
-
-    // =========================================================================
-    // URN token generation
-    // =========================================================================
-
-    private static string GenerateUrnToken(
-        string urn,
-        Dictionary<string, int> typeCounters)
-    {
-        var type = ExtractTypeFromUrn(urn);
-        var slug = SlugFromType(type);
-
-        // Stack and provider meta-types stay as opaque countered tokens because
-        // their last URN segment (project name, provider GUID) is sensitive.
-        if (slug == "stack" || slug.StartsWith("provider-", StringComparison.OrdinalIgnoreCase))
-        {
-            typeCounters.TryGetValue(slug, out var count);
-            typeCounters[slug] = ++count;
-            return slug == "stack" ? $"stack-{count:D2}" : $"{slug}-{count:D2}";
+            result["steps"] = projectedSteps;
         }
 
-        // Resource names can identify the customer, so use an opaque token
-        // derived from the resource type while keeping graph edges consistent.
-        typeCounters.TryGetValue(slug, out var cnt);
-        typeCounters[slug] = ++cnt;
-        return $"res-{slug}-{cnt:D2}";
-    }
-
-    /// <summary>
-    /// Extracts the resource-type segment from a Pulumi URN.
-    /// URN format: <c>urn:pulumi:{stack}::{project}::{type}::{name}[::…]</c>
-    /// </summary>
-    private static string ExtractTypeFromUrn(string urn)
-    {
-        // Splitting on "::" yields: [0] "urn:pulumi:{stack}", [1] "{project}",
-        //                            [2] "{type}", [3] "{name}", [4+] extras
-        var segments = urn.Split("::");
-        return segments.Length >= 3 ? segments[2] : "unknown";
-    }
-
-    /// <summary>
-    /// Converts a Pulumi resource-type string into a kebab-case slug used as
-    /// the base for anonymous token names.
-    /// </summary>
-    /// <example>
-    /// <code>
-    /// "pulumi:pulumi:Stack"                          → "stack"
-    /// "pulumi:providers:azure-native"                → "provider-azure-native"
-    /// "azure-native:sql:Database"                    → "sql-database"
-    /// "azure-native:containerservice:ManagedCluster" → "containerservice-managedcluster"
-    /// </code>
-    /// </example>
-    private static string SlugFromType(string type)
-    {
-        if (type.Equals("pulumi:pulumi:Stack", StringComparison.OrdinalIgnoreCase))
-            return "stack";
-
-        var parts = type.Split(':');
-
-        if (parts.Length >= 3
-            && parts[0].Equals("pulumi", StringComparison.OrdinalIgnoreCase)
-            && parts[1].Equals("providers", StringComparison.OrdinalIgnoreCase))
+        if (source["deployment"] is JsonObject deployment && deployment["resources"] is JsonArray resources)
         {
-            // pulumi:providers:azure-native → "provider-azure-native"
-            return "provider-" + string.Join("-", parts.Skip(2)).ToLowerInvariant();
+            shapeRecognized = true;
+            var projectedResources = new JsonArray();
+            var index = 0;
+            foreach (var resource in resources.OfType<JsonObject>())
+                if (ProjectResource(resource, $"$.deployment.resources[{index++}]") is { } projected
+                    && projected["urn"] is not null && !IsPulumiInternal(projected))
+                    projectedResources.Add(projected);
+            result["deployment"] = new JsonObject { ["resources"] = projectedResources };
         }
 
-        // azure-native:sql:Database          → skip first segment → "sql-database"
-        // azure-native:containerservice:ManagedCluster → "containerservice-managedcluster"
-        return string.Join("-", parts.Skip(1)).ToLowerInvariant();
+        if (!shapeRecognized)
+            throw new UnsupportedPayloadException(
+                "Only Pulumi previews and stack exports can be estimated; nothing was sent for this provider.");
+
+        return result.ToJsonString();
     }
 
-    // =========================================================================
-    // Pass 2 — Graph-preserving Transformation
-    // =========================================================================
-
-    private static JsonNode? TransformNode(
-        JsonNode? node,
-        string? parentKey,
-        IReadOnlyDictionary<string, string> urnMap,
-        IReadOnlyDictionary<string, string> guidMap)
+    private static JsonObject? ProjectResource(JsonObject? resource, string at)
     {
-        return node switch
-        {
-            JsonObject obj => TransformObject(obj, urnMap, guidMap),
-            JsonArray  arr => TransformArray(arr, parentKey, urnMap, guidMap),
-            JsonValue  val => TransformValue(val, urnMap, guidMap),
-            null           => null,
-            _              => node.DeepClone(),
-        };
+        if (resource is null || IsSecret(resource))
+            return null;
+        var projected = new JsonObject();
+        var urn = Urn(resource["urn"], $"{at}.urn");
+        if (urn is not null)
+            projected["urn"] = urn;
+        var type = Text(resource["type"], $"{at}.type");
+        if (type is not null && TypeShape.IsMatch(type))
+            projected["type"] = type;
+        if (resource["custom"] is JsonValue custom && custom.GetValueKind() is JsonValueKind.True or JsonValueKind.False)
+            projected["custom"] = custom.GetValueKind() == JsonValueKind.True;
+
+        // Inputs and IDs only for providers the API prices; anything else is reported as unsupported by the API.
+        if (type is null || !PricedProviderPrefixes.Any(prefix => type.StartsWith(prefix, StringComparison.Ordinal)))
+            return projected;
+
+        if (Text(resource["id"], $"{at}.id") is { } id && id.Length <= 1024
+            && (ArmIdShape.IsMatch(id) || LakebaseIdShape.IsMatch(id) || EntraIdShape.IsMatch(id)) && PathShape.IsMatch(id))
+            projected["id"] = id;
+        if (resource["inputs"] is JsonObject inputs && !IsSecret(inputs))
+            projected["inputs"] = ProjectObject(inputs, InputTree, $"{at}.inputs");
+        return projected;
     }
 
-    private static JsonObject TransformObject(
-        JsonObject obj,
-        IReadOnlyDictionary<string, string> urnMap,
-        IReadOnlyDictionary<string, string> guidMap)
+    private static JsonObject ProjectObject(JsonObject source, PathNode node, string at)
     {
         var result = new JsonObject();
-
-        foreach (var (key, value) in obj)
+        foreach (var (key, child) in node.Children)
         {
-            // -----------------------------------------------------------------
-            // 0. Dropped keys — strip entirely to reduce payload size
-            // -----------------------------------------------------------------
-            if (DroppedKeys.Contains(key))
+            var value = source[key];
+            if (value is null || IsSecret(value))
                 continue;
 
-            // Null JSON values are preserved as-is
-            if (value is null)
-            {
-                result[key] = null;
-                continue;
-            }
-
-            // -----------------------------------------------------------------
-            // 1. Pricing whitelist — deep-clone the entire subtree unchanged
-            // -----------------------------------------------------------------
-            if (PricingWhitelistKeys.Contains(key))
-            {
-                result[key] = value.DeepClone();
-                continue;
-            }
-
-            // -----------------------------------------------------------------
-            // 2. Graph / structural URN fields
-            // -----------------------------------------------------------------
-            if (GraphUrnKeys.Contains(key)
-                && value is JsonValue urnVal
-                && urnVal.GetValueKind() == JsonValueKind.String)
-            {
-                var urnStr = urnVal.GetValue<string>();
-                result[key] = MapUrnOrGuid(urnStr, urnMap, guidMap);
-                continue;
-            }
-
-            // -----------------------------------------------------------------
-            // 3. dependencies: array of URN strings
-            // -----------------------------------------------------------------
-            if (key.Equals("dependencies", StringComparison.OrdinalIgnoreCase)
-                && value is JsonArray depsArr)
-            {
-                result[key] = MapUrnArray(depsArr, urnMap, guidMap);
-                continue;
-            }
-
-            // -----------------------------------------------------------------
-            // 4. propertyDependencies: { propertyName: URN[] | null }
-            // -----------------------------------------------------------------
-            if (key.Equals("propertyDependencies", StringComparison.OrdinalIgnoreCase)
-                && value is JsonObject propDeps)
-            {
-                result[key] = MapPropertyDependencies(propDeps, urnMap, guidMap);
-                continue;
-            }
-
-            // -----------------------------------------------------------------
-            // 5. Sensitive keys — string values are unconditionally redacted
-            // -----------------------------------------------------------------
-            if (SensitiveKeys.Contains(key))
-            {
-                // Plain string → redact.  Object / array (defensive) → recurse
-                // so nested pricing fields are still preserved.
-                result[key] = value is JsonValue
-                    ? JsonValue.Create("[redacted]")
-                    : TransformNode(value, key, urnMap, guidMap);
-                continue;
-            }
-
-            // -----------------------------------------------------------------
-            // 6. Default — recurse; leaf strings are sanitised by TransformValue
-            // -----------------------------------------------------------------
-            result[key] = TransformNode(value, key, urnMap, guidMap);
+            var path = $"{at}.{key}";
+            var projected = child.IsArray ? ProjectArray(value, child, path) : ProjectValue(value, child, path);
+            if (projected is not null)
+                result[key] = projected;
         }
-
         return result;
     }
 
-    private static JsonArray TransformArray(
-        JsonArray arr,
-        string? parentKey,
-        IReadOnlyDictionary<string, string> urnMap,
-        IReadOnlyDictionary<string, string> guidMap)
+    private static JsonNode? ProjectArray(JsonNode value, PathNode node, string at)
     {
+        if (value is not JsonArray array)
+            return null;
         var result = new JsonArray();
-        foreach (var item in arr)
-            result.Add(TransformNode(item, parentKey, urnMap, guidMap));
-        return result;
-    }
-
-    /// <summary>
-    /// Sanitises a single JSON string leaf value:
-    /// <list type="bullet">
-    ///   <item>Full Pulumi URN → replaced via the URN map.</item>
-    ///   <item>String that embeds one or more GUIDs → GUIDs are substituted
-    ///         via the GUID map; surrounding text is preserved.</item>
-    ///   <item>All other strings → returned unchanged (non-identifying values
-    ///         such as <c>"Regular"</c>, <c>"Linux"</c>, <c>"FromImage"</c>).
-    ///   </item>
-    /// </list>
-    /// Non-string JSON values (numbers, booleans, null) are always deep-cloned
-    /// without modification.
-    /// </summary>
-    private static JsonNode? TransformValue(
-        JsonValue val,
-        IReadOnlyDictionary<string, string> urnMap,
-        IReadOnlyDictionary<string, string> guidMap)
-    {
-        if (val.GetValueKind() != JsonValueKind.String)
-            return val.DeepClone();
-
-        var str = val.GetValue<string>();
-
-        // Full Pulumi URN
-        if (str.StartsWith("urn:pulumi:", StringComparison.OrdinalIgnoreCase))
-            return JsonValue.Create(MapUrn(str, urnMap));
-
-        // Strings that contain at least one GUID (standalone or embedded)
-        if (GuidRegex.IsMatch(str))
+        var index = 0;
+        foreach (var element in array)
         {
-            var replaced = GuidRegex.Replace(str, m =>
-            {
-                var lower = m.Value.ToLowerInvariant();
-                return guidMap.TryGetValue(lower, out var token)
-                    ? token
-                    : "[redacted-guid]";
-            });
-            return JsonValue.Create(replaced);
-        }
-
-        // Non-identifying string — preserve as-is
-        return val.DeepClone();
-    }
-
-    // =========================================================================
-    // Mapping helpers
-    // =========================================================================
-
-    /// <summary>
-    /// Looks up <paramref name="value"/> in the URN map first, then falls back
-    /// to GUID map / GUID-regex replacement, then returns <c>[redacted]</c>.
-    /// Empty / null values are returned unchanged (they represent absent parents).
-    /// </summary>
-    private static string MapUrnOrGuid(
-        string value,
-        IReadOnlyDictionary<string, string> urnMap,
-        IReadOnlyDictionary<string, string> guidMap)
-    {
-        if (string.IsNullOrEmpty(value))
-            return value;
-
-        if (urnMap.TryGetValue(value, out var urnToken))
-            return urnToken;
-
-        if (Guid.TryParse(value, out _))
-        {
-            var key = value.ToLowerInvariant();
-            if (guidMap.TryGetValue(key, out var guidToken))
-                return guidToken;
-        }
-
-        if (GuidRegex.IsMatch(value))
-        {
-            return GuidRegex.Replace(value, m =>
-            {
-                var key = m.Value.ToLowerInvariant();
-                return guidMap.TryGetValue(key, out var t) ? t : "[redacted-guid]";
-            });
-        }
-
-        return "[redacted]";
-    }
-
-    private static string MapUrn(string urn, IReadOnlyDictionary<string, string> urnMap)
-        => urnMap.TryGetValue(urn, out var token) ? token : "[redacted-urn]";
-
-    private static JsonArray MapUrnArray(
-        JsonArray arr,
-        IReadOnlyDictionary<string, string> urnMap,
-        IReadOnlyDictionary<string, string> guidMap)
-    {
-        var result = new JsonArray();
-        foreach (var item in arr)
-        {
-            if (item is JsonValue itemVal
-                && itemVal.GetValueKind() == JsonValueKind.String)
-            {
-                result.Add(JsonValue.Create(
-                    MapUrnOrGuid(itemVal.GetValue<string>(), urnMap, guidMap)));
-            }
-            else
-            {
-                result.Add(item?.DeepClone());
-            }
-        }
-        return result;
-    }
-
-    private static JsonObject MapPropertyDependencies(
-        JsonObject propDeps,
-        IReadOnlyDictionary<string, string> urnMap,
-        IReadOnlyDictionary<string, string> guidMap)
-    {
-        var result = new JsonObject();
-        foreach (var (propKey, propValue) in propDeps)
-        {
-            // Skip null and empty arrays — they carry no dependency edges and
-            // are a significant source of payload bloat on large stacks.
-            if (propValue is not JsonArray urnArr || urnArr.Count == 0)
+            var path = $"{at}[{index++}]";
+            if (element is null || IsSecret(element))
                 continue;
-
-            result[propKey] = MapUrnArray(urnArr, urnMap, guidMap);
+            if (ProjectValue(element, node, path) is { } projected)
+                result.Add(projected);
         }
         return result;
+    }
+
+    private static JsonNode? ProjectValue(JsonNode value, PathNode node, string at)
+    {
+        if (node.Kind is { } kind)
+            return kind switch
+            {
+                Kind.PresenceOnly => value is JsonObject ? new JsonObject() : null,
+                Kind.CountOnly => value is JsonArray list ? new JsonArray(list.Select(_ => (JsonNode?)new JsonObject()).ToArray()) : null,
+                _ when value is JsonArray list => CheckedList(list, kind, at),
+                _ => Checked(value, kind, at)
+            };
+        return value is JsonObject obj ? ProjectObject(obj, node, at) : null;
+    }
+
+    private static JsonArray? CheckedList(JsonArray list, Kind kind, string at)
+    {
+        var values = list.Select((item, index) => Checked(item, kind, $"{at}[{index}]")).ToArray();
+        return values.All(value => value is not null) ? new JsonArray(values) : null;
+    }
+
+    /// <summary>A value of the expected type, or null (dropped). Secret-shaped strings refuse the payload.</summary>
+    private static JsonValue? Checked(JsonNode? node, Kind kind, string at)
+    {
+        if (node is not JsonValue value)
+            return null;
+        switch (value.GetValueKind())
+        {
+            case JsonValueKind.String:
+                var text = Text(value, at);
+                return text is not null && kind switch
+                {
+                    Kind.Token => TokenShape.IsMatch(text),
+                    Kind.Location => LocationShape.IsMatch(text),
+                    Kind.ResourcePath => text.Length <= 1024 && PathShape.IsMatch(text),
+                    _ => false
+                } ? JsonValue.Create(text) : null;
+            case JsonValueKind.Number when kind == Kind.Number:
+                return value.TryGetValue<decimal>(out var number) && number is >= -1_000_000_000_000m and <= 1_000_000_000_000m
+                    ? JsonValue.Create(number) : null;
+            case JsonValueKind.True or JsonValueKind.False when kind == Kind.Bool:
+                return JsonValue.Create(value.GetValueKind() == JsonValueKind.True);
+            default:
+                return null;
+        }
+    }
+
+    /// <summary>The string value, checked for secret shapes; null for a non-string or the masked "[secret]".</summary>
+    private static string? Text(JsonNode? node, string at)
+    {
+        if (node is not JsonValue value || value.GetValueKind() != JsonValueKind.String)
+            return null;
+        var text = value.GetValue<string>();
+        if (text == MaskedSecret)
+            return null;
+        if (LooksLikeSecret(text))
+            throw new SecretValueException(at);
+        return text;
+    }
+
+    internal static bool LooksLikeSecret(string text)
+    {
+        if (SecretShape.IsMatch(text) || HighEntropy(text))
+            return true;
+        // URNs and resource paths: every segment on its own (a secret can hide in a name segment).
+        return (text.Contains('/') || text.Contains(':'))
+            && text.Split(['/', ':'], StringSplitOptions.RemoveEmptyEntries)
+                .Any(segment => segment != text && (SecretShape.IsMatch(segment) || HighEntropy(segment)));
+    }
+
+    private static bool HighEntropy(string text)
+    {
+        // Long strings in a key alphabet that mix upper case, lower case and digits and carry high entropy. Resource
+        // paths are exempt as a whole: they are long and mixed-case by nature; their segments are checked one by one.
+        if (text.Length < 32 || ArmIdShape.IsMatch(text) || LakebaseIdShape.IsMatch(text) || !KeyAlphabet.IsMatch(text))
+            return false;
+        if (!text.Any(char.IsAsciiLetterUpper) || !text.Any(char.IsAsciiLetterLower) || !text.Any(char.IsAsciiDigit))
+            return false;
+        var entropy = text.GroupBy(c => c).Sum(group =>
+        {
+            var p = (double)group.Count() / text.Length;
+            return -p * Math.Log2(p);
+        });
+        return entropy >= 4.0;
+    }
+
+    private static string? Urn(JsonNode? node, string at)
+    {
+        var urn = Text(node, at);
+        if (urn is null || urn.Length > 1024)
+            return null;
+        var parts = urn.Split("::");
+        return parts.Length == 4 && parts[0].StartsWith("urn:pulumi:", StringComparison.Ordinal)
+            && TokenShape.IsMatch(parts[0][11..]) && TokenShape.IsMatch(parts[1])
+            && parts[2].Split('$').All(TypeShape.IsMatch) && TokenShape.IsMatch(parts[3])
+            ? urn : null;
+    }
+
+    private static bool IsSecret(JsonNode node) => node is JsonObject obj && obj.ContainsKey(SecretSignatureKey);
+
+    private static bool IsPulumiInternal(JsonObject state) =>
+        state["type"] is JsonValue type && type.GetValue<string>().StartsWith("pulumi:", StringComparison.Ordinal);
+
+    private static bool IsPulumiInternalUrn(string urn) =>
+        urn.Split("::") is { Length: 4 } parts && parts[2].Split('$')[^1].StartsWith("pulumi:", StringComparison.Ordinal);
+
+    private sealed class PathNode
+    {
+        public Dictionary<string, PathNode> Children { get; } = new(StringComparer.Ordinal);
+        public Kind? Kind { get; private set; }
+        public bool IsArray { get; private set; }
+
+        public static PathNode Build(IEnumerable<(string Path, Kind Kind)> paths)
+        {
+            var root = new PathNode();
+            foreach (var (path, kind) in paths)
+            {
+                var node = root;
+                foreach (var raw in path.Split('.'))
+                {
+                    var isArray = raw.EndsWith("[]", StringComparison.Ordinal);
+                    var key = isArray ? raw[..^2] : raw;
+                    if (!node.Children.TryGetValue(key, out var child))
+                        node.Children[key] = child = new PathNode();
+                    child.IsArray |= isArray;
+                    node = child;
+                }
+                node.Kind = kind;
+            }
+            return root;
+        }
     }
 }

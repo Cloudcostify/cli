@@ -2,7 +2,6 @@ using System.Text.Json;
 using CostEstimationCli.Configuration;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
-using Pulumi.Automation;
 
 namespace CostEstimationCli.Services.Providers;
 
@@ -13,14 +12,17 @@ public class PulumiProvider : IInfrastructureProvider
 {
     private readonly PulumiSettings _settings;
     private readonly ILogger<PulumiProvider> _logger;
+    private readonly IPulumiStackExporter _exporter;
 
     public string Name => "Pulumi";
     public string DisplayName => "🟣 Pulumi";
 
     public PulumiProvider(
         IOptions<PulumiSettings> settings,
-        ILogger<PulumiProvider> logger)
+        ILogger<PulumiProvider> logger,
+        IPulumiStackExporter exporter)
     {
+        _exporter = exporter ?? throw new ArgumentNullException(nameof(exporter));
         _settings = settings?.Value ?? throw new ArgumentNullException(nameof(settings));
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
     }
@@ -48,14 +50,11 @@ public class PulumiProvider : IInfrastructureProvider
             _logger.LogDebug("Exporting Pulumi stack: {StackName} for project: {ProjectName}",
                 _settings.StackName, _settings.ProjectName);
 
-            var program = PulumiFn.Create(() => { });
-            var stackArgs = new InlineProgramArgs(_settings.ProjectName, _settings.StackName, program);
-
-            var stack = await LocalWorkspace.CreateOrSelectStackAsync(stackArgs, cancellationToken);
-            var export = await stack.ExportStackAsync(cancellationToken);
+            // Secrets stay encrypted: the export never runs with --show-secrets (see PulumiCliStackExporter).
+            var export = await _exporter.ExportAsync(_settings.ProjectName, _settings.StackName, cancellationToken);
 
             _logger.LogDebug("Pulumi stack exported successfully");
-            return JsonSerializer.Serialize(export.Json);
+            return export;
         }
         catch (Exception ex)
         {

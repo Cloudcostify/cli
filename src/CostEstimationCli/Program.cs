@@ -2,6 +2,7 @@ using CostEstimationCli.Configuration;
 using CostEstimationCli.Repositories;
 using CostEstimationCli.Services;
 using CostEstimationCli.Services.Providers;
+using CostEstimationCli.Services.Sanitization;
 using CostEstimationCli.UI;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
@@ -220,8 +221,12 @@ class Program
     {
         var builder = new ConfigurationBuilder()
             .SetBasePath(AppContext.BaseDirectory)
-            .AddJsonFile("appsettings.json", optional: false, reloadOnChange: true)
-            .AddJsonFile("appsettings.Development.json", optional: true, reloadOnChange: true);
+            .AddJsonFile("appsettings.json", optional: false, reloadOnChange: true);
+
+        // Local development settings (demo mode, local API, no API key) apply only when explicitly requested,
+        // e.g. by `dotnet run` through Properties/launchSettings.json. They are never published or packed.
+        if (string.Equals(Environment.GetEnvironmentVariable("DOTNET_ENVIRONMENT"), "Development", StringComparison.OrdinalIgnoreCase))
+            builder.AddJsonFile("appsettings.Development.json", optional: true, reloadOnChange: true);
 
         // Always add environment variables; they override JSON settings in both
         // CI/CD (TF_BUILD, GITHUB_ACTIONS) and local development.
@@ -309,7 +314,7 @@ class Program
         return (provider, workingDir, budget, markdownOutPath);
     }
 
-    private static void ConfigureServices(IServiceCollection services, IConfiguration configuration, bool isDemoMode)
+    internal static void ConfigureServices(IServiceCollection services, IConfiguration configuration, bool isDemoMode)
     {
         services.AddLogging(builder =>
         {
@@ -320,6 +325,7 @@ class Program
         services.Configure<CostEstimationSettings>(configuration.GetSection(CostEstimationSettings.SectionName));
         services.Configure<PulumiSettings>(configuration.GetSection(PulumiSettings.SectionName));
 
+        services.AddTransient<IPulumiStackExporter, PulumiCliStackExporter>();
         services.AddTransient<PulumiProvider>();
         services.AddTransient<BicepProvider>();
         services.AddTransient<CdkProvider>();
@@ -336,6 +342,10 @@ class Program
 
         // Demo mode only controls the data source (file vs. real Pulumi stack).
         // The real API is always called — DemoApiRepository is never used.
-        services.AddHttpClient<IApiRepository, ApiRepository>();
+        // Every request body passes this one sanitizer (see ApiRepository). Redirects are not followed, so a header
+        // carrying the API key is never replayed to another host.
+        services.AddSingleton<IPayloadSanitizer, PayloadSanitizer>();
+        services.AddHttpClient<IApiRepository, ApiRepository>()
+            .ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler { AllowAutoRedirect = false });
     }
 }

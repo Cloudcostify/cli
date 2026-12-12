@@ -77,7 +77,7 @@ public static class ConsoleRenderer
     private static void RenderDemoModePanel(IConfigurationSection settings)
     {
         var dataPath = settings["DemoDataPath"] ?? "samples/pulumi-preview.json";
-        var warnIcon = SupportsUnicode ? "⚠️" : "[!]";
+        var warnIcon = SupportsUnicode ? "⚠️" : "[[!]]";
 
         var content = new Markup(
             $"{warnIcon}  Using sample data from: [{NeonCyan}]{Markup.Escape(dataPath)}[/]\n" +
@@ -220,11 +220,11 @@ public static class ConsoleRenderer
         table.AddColumn("Status");
 
         // Derive per-period deltas from the monthly net change
-        decimal? hourlyDelta  = delta?.NetMonthly is not 0 ? delta!.NetMonthly / 730m  : null;
-        decimal? dailyDelta   = delta?.NetMonthly is not 0 ? delta!.NetMonthly / 30m   : null;
-        decimal? weeklyDelta  = delta?.NetMonthly is not 0 ? delta!.NetMonthly / 4.33m : null;
-        decimal? monthlyDelta = delta?.NetMonthly is not 0 ? delta!.NetMonthly         : null;
-        decimal? yearlyDelta  = delta?.NetMonthly is not 0 ? delta!.NetMonthly * 12m   : null;
+        decimal? hourlyDelta  = delta is { NetMonthly: not 0 } ? delta.NetMonthly / 730m  : null;
+        decimal? dailyDelta   = delta is { NetMonthly: not 0 } ? delta.NetMonthly / 30m   : null;
+        decimal? weeklyDelta  = delta is { NetMonthly: not 0 } ? delta.NetMonthly / 4.33m : null;
+        decimal? monthlyDelta = delta is { NetMonthly: not 0 } ? delta.NetMonthly         : null;
+        decimal? yearlyDelta  = delta is { NetMonthly: not 0 } ? delta.NetMonthly * 12m   : null;
 
         AddCostRow(table, "Per Hour",  costs.PerHour,  hourlyDelta,  false);
         AddCostRow(table, "Per Day",   costs.PerDay,   dailyDelta,   false);
@@ -546,7 +546,7 @@ public static class ConsoleRenderer
 
     private static void RenderUnsupportedResources(List<UnsupportedResource> resources)
     {
-        var warningIcon = SupportsUnicode ? "⚠" : "[!]";
+        var warningIcon = SupportsUnicode ? "⚠" : "[[!]]";
         AnsiConsole.MarkupLine(
             $"  [{DarkGrey}]{warningIcon}  {resources.Count} resource(s) were found but are not yet supported for cost estimation:[/]");
         AnsiConsole.WriteLine();
@@ -582,9 +582,9 @@ public static class ConsoleRenderer
 
         var (color, icon) = pct switch
         {
-            < 50  => (CyberOrange, SupportsUnicode ? "✔" : "[OK]"),
-            < 80  => ("#ffd700",   SupportsUnicode ? "⚠" : "[!]"),
-            _     => ("#ff5555",   SupportsUnicode ? "✗" : "[X]"),
+            < 50  => (CyberOrange, SupportsUnicode ? "✔" : "[[OK]]"),
+            < 80  => ("#ffd700",   SupportsUnicode ? "⚠" : "[[!]]"),
+            _     => ("#ff5555",   SupportsUnicode ? "✗" : "[[X]]"),
         };
 
         const int barWidth = 20;
@@ -621,7 +621,7 @@ public static class ConsoleRenderer
 
     public static void RenderError(string title, string message, string? details = null)
     {
-        var errorIcon = SupportsUnicode ? "✗" : "[X]";
+        var errorIcon = SupportsUnicode ? "✗" : "[[X]]";
         var content = new Markup(
             $"[red]{Markup.Escape(message)}[/]" +
             (details is not null ? $"\n\n[{LightGrey}]{Markup.Escape(details)}[/]" : ""));
