@@ -101,12 +101,13 @@ public class CliProductionPathTests
 
     private const string EstimateResponse = "{\"cloudProvider\":\"Azure\",\"currency\":\"USD\",\"aggregateCosts\":{\"PerMonth\":12.5},\"cloudResources\":[]}";
 
-    private static async Task<CliRun> RunCli(string[] args, Dictionary<string, string> environment, string? workingDirectory = null)
+    private static async Task<CliRun> RunCli(string[] args, Dictionary<string, string> environment, string? workingDirectory = null,
+        Func<LoopbackRequest, LoopbackResponse>? respond = null)
     {
         var temp = Directory.CreateTempSubdirectory("cloudcostify-e2e-");
         try
         {
-            await using var api = new LoopbackHttpServer(_ => LoopbackResponse.Json(EstimateResponse));
+            await using var api = new LoopbackHttpServer(respond ?? (_ => LoopbackResponse.Json(EstimateResponse)));
             var callLog = Path.Combine(temp.FullName, "pulumi-calls.log");
             var startInfo = new ProcessStartInfo("dotnet")
             {
@@ -295,6 +296,51 @@ public class CliProductionPathTests
                 request.Body.Should().NotContain("\"env\"").And.NotContain("\"secretRef\"").And.NotContain("\"secrets\"")
                     .And.NotContain("clientSecret");
             }
+        }
+        finally
+        {
+            project.Delete(recursive: true);
+        }
+    }
+
+    [Test]
+    [Arguments(200)]
+    [Arguments(401)]
+    [Arguments(500)]
+    public async Task TheConfiguredApiKeyTravelsOnlyInTheHeaderOfEveryEstimateRequest(int status)
+    {
+        var project = Directory.CreateTempSubdirectory("cloudcostify-e2e-project-");
+        try
+        {
+            var apiKey = "k" + Guid.NewGuid().ToString("N") + "Ab9";
+            var environment = await PulumiEnvironment(project.FullName, Export(decrypted: false), Export(decrypted: true));
+            environment["CLOUDCOSTIFY_API_KEY"] = apiKey;
+            environment["CostEstimation__Authentication__Enabled"] = "true";
+            environment["Logging__LogLevel__Default"] = "Trace";
+            environment["Logging__LogLevel__CostEstimationCli"] = "Trace";
+            environment["Logging__LogLevel__System.Net.Http"] = "Trace";
+            var jsonReport = Path.Combine(project.FullName, "report.json");
+            var markdownReport = Path.Combine(project.FullName, "report.md");
+
+            var run = await RunCli(["--provider", "pulumi", "--directory", project.FullName, "--out-json", jsonReport, "--out-markdown", markdownReport],
+                environment, project.FullName,
+                status == 200 ? null : _ => new LoopbackResponse(status, status == 401 ? "Unauthorized" : "Internal Server Error", "{\"error\":\"x\"}"));
+
+            run.Requests.Should().NotBeEmpty();
+            foreach (var request in run.Requests)
+            {
+                request.RequestLine.Should().NotContain(apiKey, "the key never goes into the URL");
+                request.Headers.Split("\r\n").Should().Contain($"X-API-Key: {apiKey}");
+                request.Headers.Split("\r\n").Where(line => line.Contains(apiKey)).Should().ContainSingle("the key is only in its own header");
+                request.Body.Should().NotContain(apiKey);
+            }
+            run.Output.Should().NotContain(apiKey, "console and logs at Trace never show the key, also on the error path");
+            foreach (var report in new[] { jsonReport, markdownReport }.Where(File.Exists))
+                (await File.ReadAllTextAsync(report)).Should().NotContain(apiKey);
+            if (status == 200)
+                run.ExitCode.Should().Be(0, run.Output);
+            else
+                run.ExitCode.Should().NotBe(0);
         }
         finally
         {
