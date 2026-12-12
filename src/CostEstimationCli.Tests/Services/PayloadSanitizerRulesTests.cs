@@ -66,10 +66,12 @@ public class PayloadSanitizerRulesTests
     }
 
     [Test]
-    public void AValueWithATrailingLineBreakIsNotATokenAndIsDropped()
+    public void AValueWithATrailingLineBreakIsNotATokenAndRefusesThePayload()
     {
-        Sent(Export(Inputs("{\"hardwareProfile\":{\"vmSize\":\"Standard_D2s_v5\\n\"},\"location\":\"westeurope\\n\"}").AsObject()))["inputs"]!
-            .ToJsonString().Should().Be("{\"hardwareProfile\":{}}");
+        var act = () => Sent(Export(Inputs("{\"hardwareProfile\":{\"vmSize\":\"Standard_D2s_v5\\n\"}}").AsObject()));
+
+        act.Should().Throw<PayloadSanitizer.RefusedPricingInputException>()
+            .Which.Path.Should().Be("$.deployment.resources[0].inputs.hardwareProfile.vmSize");
     }
 
     [Test]
@@ -89,11 +91,20 @@ public class PayloadSanitizerRulesTests
     }
 
     [Test]
-    [Arguments("vm-generated-0a1b2c")]
-    [Arguments("default/app-secret")]
-    public void OtherResourceIdsAreDropped(string id)
+    [Arguments("vm-generated-0a1b2c", true)]
+    [Arguments("default/app-db", true)]
+    [Arguments("0123-456789-abcde", true)]
+    [Arguments("has space", false)]
+    [Arguments("a//b", false)]
+    [Arguments("x?filter=1", false)]
+    public void OpaqueIdsOfPricedResourcesAreKeptAndMalformedOnesRefuseThePayload(string id, bool kept)
     {
-        Sent(Export(new JsonObject(), id: id)).ContainsKey("id").Should().BeFalse();
+        var act = () => Sent(Export(new JsonObject(), id: id));
+
+        if (kept)
+            act().Should().ContainKey("id").WhoseValue!.GetValue<string>().Should().Be(id);
+        else
+            act.Should().Throw<PayloadSanitizer.RefusedPricingInputException>().Which.Path.Should().Be("$.deployment.resources[0].id");
     }
 
     public static IEnumerable<string> SecretShapes() =>
@@ -133,19 +144,159 @@ public class PayloadSanitizerRulesTests
             .Should().Throw<PayloadSanitizer.SecretValueException>();
     }
 
-    [Test]
-    public void ValuesOfTheWrongTypeAreDropped()
-    {
-        var inputs = Sent(Export(new JsonObject
-        {
-            ["vCores"] = "two",
-            ["zoneRedundant"] = "yes",
-            ["location"] = 12,
-            ["sku"] = new JsonObject { ["name"] = new JsonObject { ["nested"] = "x" }, ["capacity"] = "3" },
-            ["hardwareProfile"] = new JsonObject { ["vmSize"] = "Standard D2 v5; drop" }
-        }))["inputs"]!;
+    public static IEnumerable<(string Inputs, string Path)> WrongTypes() =>
+    [
+        ("{\"vCores\":\"two\"}", "vCores"),
+        ("{\"zoneRedundant\":\"yes\"}", "zoneRedundant"),
+        ("{\"location\":12}", "location"),
+        ("{\"sku\":{\"name\":{\"nested\":\"x\"}}}", "sku.name"),
+        ("{\"sku\":{\"capacity\":\"3\"}}", "sku.capacity"),
+        ("{\"sku\":{\"capacity\":1e13}}", "sku.capacity"),
+        ("{\"sku\":\"Standard\"}", "sku"),
+        ("{\"hardwareProfile\":{\"vmSize\":\"Standard D2 v5; drop\"}}", "hardwareProfile.vmSize"),
+        ("{\"agentPoolProfiles\":{\"count\":3}}", "agentPoolProfiles"),
+        ("{\"agentPoolProfiles\":[null]}", "agentPoolProfiles[0]"),
+        ("{\"loadBalancingRules\":{}}", "loadBalancingRules"),
+        ("{\"osProfile\":{\"linuxConfiguration\":true}}", "osProfile.linuxConfiguration"),
+        ("{\"privateLinkServiceConnections\":[{\"groupIds\":[\"blob\",7]}]}", "privateLinkServiceConnections[0].groupIds[1]")
+    ];
 
-        inputs.ToJsonString().Should().Be("{\"sku\":{},\"hardwareProfile\":{}}");
+    [Test]
+    [MethodDataSource(nameof(WrongTypes))]
+    public void EveryPriceRelevantValueOfTheWrongTypeRefusesThePayload(string inputs, string path)
+    {
+        var act = () => Sent(Export(Inputs(inputs).AsObject()));
+
+        act.Should().Throw<PayloadSanitizer.RefusedPricingInputException>()
+            .Which.Path.Should().Be($"$.deployment.resources[0].inputs.{path}");
+    }
+
+    private static string Step(string urn, string op = "create", string type = "azure-native:compute:VirtualMachine", string inputs = "{}") =>
+        $"{{\"steps\":[{{\"op\":\"{op}\",\"urn\":\"{urn}\",\"newState\":{{\"type\":\"{type}\",\"custom\":true,\"inputs\":{inputs}}}}}]}}";
+
+    public static IEnumerable<(string Payload, string Path)> InvalidStructures() =>
+    [
+        (Step("not-a-urn"), "$.steps[0].urn"),
+        (Step("urn:pulumi:dev::proj::azure-native:compute:VirtualMachine::vm one"), "$.steps[0].urn"),
+        ("{\"steps\":[{\"op\":\"create\",\"newState\":{\"type\":\"azure-native:compute:VirtualMachine\"}}]}", "$.steps[0].urn"),
+        ("{\"steps\":[\"vm\"]}", "$.steps[0]"),
+        ("{\"steps\":{}}", "$.steps"),
+        (Step(Urn, op: "explode"), "$.steps[0].op"),
+        (Step(Urn, type: "azure native"), "$.steps[0].newState.type"),
+        ("{\"steps\":[{\"op\":\"create\",\"urn\":\"" + Urn + "\",\"newState\":\"x\"}]}", "$.steps[0].newState"),
+        (Step(Urn, inputs: "[]"), "$.steps[0].newState.inputs"),
+        ("{\"deployment\":{\"resources\":[{\"type\":\"azure-native:compute:VirtualMachine\",\"inputs\":{}}]}}", "$.deployment.resources[0].urn"),
+        ("{\"deployment\":{\"resources\":[{\"urn\":\"" + Urn + "\",\"inputs\":{}}]}}", "$.deployment.resources[0].type"),
+        ("{\"deployment\":{\"resources\":{}}}", "$.deployment.resources"),
+        ("{\"config\":{\"azure-native:location\":\"west europe!\"},\"steps\":[]}", "$.config['azure-native:location']"),
+        ("{\"config\":{\"azure-native:subscriptionId\":\"sub-1\"},\"steps\":[]}", "$.config['azure-native:subscriptionId']")
+    ];
+
+    [Test]
+    [MethodDataSource(nameof(InvalidStructures))]
+    public void APotentiallyBillableResourceWithAnInvalidIdentityOrStructureRefusesThePayload(string payload, string path)
+    {
+        var act = () => new PayloadSanitizer().Sanitize(payload);
+
+        act.Should().Throw<PayloadSanitizer.RefusedPricingInputException>().Which.Path.Should().Be(path);
+    }
+
+    [Test]
+    public void PulumiUnknownValuesAndExplicitNullsAreNotTreatedAsInvalid()
+    {
+        var inputs = Sent(Export(Inputs(
+            "{\"location\":\"swedencentral\",\"vnetConfiguration\":{\"infrastructureSubnetId\":\"" + PayloadSanitizer.UnknownValue + "\"},"
+            + "\"sku\":{\"capacity\":\"" + PayloadSanitizer.UnknownValue + "\",\"tier\":null}}").AsObject()))["inputs"]!;
+
+        inputs.ToJsonString().Should().Be(
+            "{\"location\":\"swedencentral\",\"sku\":{\"capacity\":\"" + PayloadSanitizer.UnknownValue + "\"},"
+            + "\"vnetConfiguration\":{\"infrastructureSubnetId\":\"" + PayloadSanitizer.UnknownValue + "\"}}",
+            "an unknown is passed on so the API can report it; a JSON null means not set");
+    }
+
+    [Test]
+    public void StackAndProviderResourcesAreNotBillableAndAreLeftOut()
+    {
+        var sent = JsonNode.Parse(new PayloadSanitizer().Sanitize(
+            "{\"deployment\":{\"resources\":[{\"urn\":\"urn:pulumi:dev::proj::pulumi:pulumi:Stack::proj-dev\",\"type\":\"pulumi:pulumi:Stack\"},"
+            + "{\"urn\":\"urn:pulumi:dev::proj::pulumi:providers:azure-native::default\",\"type\":\"pulumi:providers:azure-native\",\"inputs\":{\"x\":1}},"
+            + "{\"urn\":\"" + Urn + "\",\"type\":\"azure-native:compute:VirtualMachine\",\"inputs\":{}}]}}"))!;
+
+        sent["deployment"]!["resources"]!.AsArray().Select(r => r!["type"]!.GetValue<string>())
+            .Should().Equal("azure-native:compute:VirtualMachine");
+    }
+
+    [Test]
+    public void UnpricedProvidersKeepTheirIdentitySoTheApiReportsThemAsUnsupported()
+    {
+        var sent = Sent(Export(Inputs("{\"anything\":{\"nested\":[1,\"x\"]},\"length\":\"not-a-number\"}").AsObject(),
+            type: "random:index/randomPassword:RandomPassword", urn: "urn:pulumi:dev::proj::random:index/randomPassword:RandomPassword::pw"));
+
+        sent.Select(p => p.Key).Should().BeEquivalentTo(["urn", "type", "custom"], "the API never reads their inputs");
+    }
+
+    /// <summary>Every allowlisted path, with a valid value of its kind.</summary>
+    private static JsonObject FullInputs()
+    {
+        var root = new JsonObject();
+        foreach (var path in PayloadSanitizer.AllowlistedInputPaths)
+        {
+            JsonNode node = root;
+            var parts = path.Split('.');
+            for (var i = 0; i < parts.Length; i++)
+            {
+                var isArray = parts[i].EndsWith("[]", StringComparison.Ordinal);
+                var key = isArray ? parts[i][..^2] : parts[i];
+                var last = i == parts.Length - 1;
+                var obj = node as JsonObject ?? node.AsArray()[0]!.AsObject();
+                if (last)
+                {
+                    JsonNode leaf = key switch
+                    {
+                        "location" => "swedencentral",
+                        "loadBalancingRules" or "outboundRules" or "privateEndpointConnections" => new JsonArray(new JsonObject(), new JsonObject()),
+                        "linuxConfiguration" or "windowsConfiguration" => new JsonObject(),
+                        "infrastructureSubnetId" or "parent" or "workspaceId" => "projects/p1/branches/b1",
+                        _ when path.Contains("Redundant") || path.Contains("disabled") || path.Contains("internal")
+                               || path.Contains("Enabled") || path.Contains("V2") || path.Contains("noSuspension") || path.Contains("createBeforeDelete") => true,
+                        _ when key is "groupIds" => new JsonArray("blob", "queue"),
+                        _ => key.Any(char.IsUpper) && (key.EndsWith("Cu") || key.EndsWith("GB") || key.EndsWith("IOps") || key.EndsWith("Price")
+                                || key.EndsWith("Replicas") || key.EndsWith("Limit") || key.EndsWith("Timeout") || key.EndsWith("Minutes"))
+                             || key is "count" or "capacity" or "cpu" or "vCores" or "parallelism" or "min" or "max"
+                            ? 2 : "tok-" + key
+                    };
+                    obj[key] = isArray ? new JsonArray(leaf) : leaf;
+                }
+                else
+                {
+                    if (obj[key] is null)
+                        obj[key] = isArray ? new JsonArray(new JsonObject()) : new JsonObject();
+                    node = obj[key]!;
+                }
+            }
+        }
+        return root;
+    }
+
+    [Test]
+    public void NoPresentPriceRelevantValueIsEverDropped()
+    {
+        var inputs = FullInputs();
+        var sent = Sent(Export(inputs.DeepClone().AsObject()))["inputs"]!;
+
+        foreach (var path in PayloadSanitizer.AllowlistedInputPaths)
+        {
+            JsonNode? source = inputs, projected = sent;
+            foreach (var raw in path.Split('.'))
+            {
+                var key = raw.TrimEnd('[', ']');
+                source = source is JsonArray a ? a[0]![key] : source![key];
+                projected = projected is JsonArray b ? b[0]![key] : projected?[key];
+            }
+            projected.Should().NotBeNull($"'{path}' was present in the input");
+            if (source is JsonValue)
+                projected!.ToJsonString().Should().Be(source.ToJsonString(), $"'{path}' is sent unchanged");
+        }
     }
 
     [Test]

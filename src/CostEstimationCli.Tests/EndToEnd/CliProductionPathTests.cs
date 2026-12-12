@@ -30,7 +30,7 @@ public class CliProductionPathTests
         : new() { [PayloadSanitizer.SecretSignatureKey] = "1b47061264138c4ac30d75fd1eb44270", ["ciphertext"] = CipherMarker };
 
     /// <summary>A stack export as `pulumi stack export` prints it: secrets encrypted unless decrypted is true.</summary>
-    private static string Export(bool decrypted, string skuName = "Standard_D2s_v5") => new JsonObject
+    private static string Export(bool decrypted, string skuName = "Standard_D2s_v5", Func<JsonNode>? vmSize = null) => new JsonObject
     {
         ["version"] = 3,
         ["deployment"] = new JsonObject
@@ -61,7 +61,7 @@ public class CliProductionPathTests
                         ["location"] = "West Europe",
                         ["resourceGroupName"] = "rg",
                         ["vmName"] = "vm",
-                        ["hardwareProfile"] = new JsonObject { ["vmSize"] = skuName },
+                        ["hardwareProfile"] = new JsonObject { ["vmSize"] = vmSize?.Invoke() ?? skuName },
                         ["osProfile"] = new JsonObject
                         {
                             ["adminPassword"] = Envelope(decrypted),
@@ -125,10 +125,12 @@ public class CliProductionPathTests
                 startInfo.Environment.Remove(key);
             startInfo.Environment["PATH"] = FakePulumiDirectory + Path.PathSeparator + Environment.GetEnvironmentVariable("PATH");
             startInfo.Environment["CLOUDCOSTIFY_BASE_URL"] = api.Origin + "/api/cost-estimates";
+            // The loopback stand-in speaks plain HTTP: the explicit local-test opt-in (HTTPS is required otherwise).
+            startInfo.Environment["CostEstimation__AllowInsecureLoopbackHttp"] = "true";
             startInfo.Environment["FAKE_PULUMI_CALL_LOG"] = callLog;
             startInfo.Environment["NO_COLOR"] = "1";
             foreach (var (key, value) in environment)
-                startInfo.Environment[key] = value;
+                startInfo.Environment[key] = value.Replace("{authority}", api.Origin["http://".Length..]);
 
             using var process = Process.Start(startInfo)!;
             var stdout = process.StandardOutput.ReadToEndAsync();
@@ -242,6 +244,36 @@ public class CliProductionPathTests
     }
 
     [Test]
+    [Arguments("ciphertext")]
+    [Arguments("number")]
+    [Arguments("injection")]
+    public async Task APriceRelevantValueThatCannotBeSentRefusesTheRunInsteadOfAPartialEstimate(string kind)
+    {
+        var project = Directory.CreateTempSubdirectory("cloudcostify-e2e-project-");
+        try
+        {
+            Func<JsonNode> vmSize = kind switch
+            {
+                "ciphertext" => () => Envelope(decrypted: false),
+                "number" => () => 42,
+                _ => () => "Standard_D2s_v5' or 1 eq 1"
+            };
+            var environment = await PulumiEnvironment(project.FullName, Export(false, vmSize: vmSize), Export(true, vmSize: vmSize));
+
+            var run = await RunCli(["--provider", "pulumi", "--directory", project.FullName], environment, project.FullName);
+
+            run.ExitCode.Should().NotBe(0);
+            run.Requests.Should().BeEmpty("sending the VM without its size would give an incomplete estimate");
+            run.Output.Should().Contain("hardwareProfile.vmSize", "the error names the path");
+            run.Output.Should().NotContain(CipherMarker);
+        }
+        finally
+        {
+            project.Delete(recursive: true);
+        }
+    }
+
+    [Test]
     public async Task DemoPreviewSendsOnlyAllowlistedFieldsOnTheMainAndTheDeltaRequest()
     {
         var project = Directory.CreateTempSubdirectory("cloudcostify-e2e-project-");
@@ -341,6 +373,73 @@ public class CliProductionPathTests
                 run.ExitCode.Should().Be(0, run.Output);
             else
                 run.ExitCode.Should().NotBe(0);
+        }
+        finally
+        {
+            project.Delete(recursive: true);
+        }
+    }
+
+    public static IEnumerable<(string BaseUrl, string OptIn, string Expected)> RefusedBaseUrls() =>
+    [
+        ("http://{authority}/api/cost-estimates", "false", "must use HTTPS"),
+        ("http://svc:SECRET@{authority}/api/cost-estimates", "true", "must not contain credentials"),
+        ("http://api.cloudcostify.invalid/api/cost-estimates", "true", "must use HTTPS"),
+        ("not a url", "true", "not a valid")
+    ];
+
+    [Test]
+    [MethodDataSource(nameof(RefusedBaseUrls))]
+    public async Task OnlyHttpsOrAnExplicitLocalLoopbackApiIsEverCalled(string baseUrl, string optIn, string expected)
+    {
+        var project = Directory.CreateTempSubdirectory("cloudcostify-e2e-project-");
+        try
+        {
+            var environment = await PulumiEnvironment(project.FullName, Export(decrypted: false), Export(decrypted: true));
+            environment["CLOUDCOSTIFY_BASE_URL"] = baseUrl.Replace("SECRET", Marker);
+            environment["CostEstimation__AllowInsecureLoopbackHttp"] = optIn;
+
+            var run = await RunCli(["--provider", "pulumi", "--directory", project.FullName], environment, project.FullName);
+
+            run.ExitCode.Should().NotBe(0);
+            run.Requests.Should().BeEmpty();
+            run.PulumiCalls.Should().BeEmpty("the URL is checked before any work starts");
+            run.Output.Should().Contain(expected).And.NotContain(Marker);
+        }
+        finally
+        {
+            project.Delete(recursive: true);
+        }
+    }
+
+    public static IEnumerable<(string Stderr, string ErrorCode)> PulumiFailures() =>
+    [
+        ("error: no stack named 'dev' found", "PULUMI_STACK_NOT_FOUND"),
+        ("error: PULUMI_ACCESS_TOKEN must be set for login during non-interactive mode", "PULUMI_NOT_LOGGED_IN"),
+        ("error: constructing secrets manager of type \"passphrase\": passphrase must be set", "PULUMI_SECRETS_PROVIDER_UNAVAILABLE"),
+        ("panic: runtime error: invalid memory address", "PULUMI_EXPORT_FAILED")
+    ];
+
+    [Test]
+    [MethodDataSource(nameof(PulumiFailures))]
+    public async Task PulumiErrorOutputNeverReachesTheConsoleOrLogsOnlyAStructuredCode(string stderr, string errorCode)
+    {
+        var project = Directory.CreateTempSubdirectory("cloudcostify-e2e-project-");
+        try
+        {
+            var environment = await PulumiEnvironment(project.FullName, Export(decrypted: false), Export(decrypted: true));
+            // What pulumi prints can carry backend URLs, organisation names, paths or tokens.
+            environment["FAKE_PULUMI_STDERR"] = $"{stderr}\nbackend https://{Marker}.example.invalid token={Marker} path=/home/{Marker}";
+            environment["FAKE_PULUMI_EXIT"] = "255";
+            environment["Logging__LogLevel__Default"] = "Trace";
+            environment["Logging__LogLevel__CostEstimationCli"] = "Trace";
+
+            var run = await RunCli(["--provider", "pulumi", "--directory", project.FullName], environment, project.FullName);
+
+            run.ExitCode.Should().NotBe(0);
+            run.Requests.Should().BeEmpty();
+            run.Output.Should().Contain(errorCode);
+            run.Output.Should().NotContain(Marker, "pulumi's own output is never shown or logged");
         }
         finally
         {

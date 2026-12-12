@@ -64,20 +64,19 @@ public class ApiRepository : IApiRepository
             throw new ArgumentException("Pulumi preview JSON cannot be empty", nameof(pulumiPreviewJson));
         }
 
-        if (string.IsNullOrWhiteSpace(_settings.BaseUrl))
-        {
-            throw new InvalidOperationException("Base URL is not configured");
-        }
+        // HTTPS only (plain HTTP just for explicit local loopback runs), no embedded credentials. Checked before
+        // anything is logged or sent.
+        var baseUri = ApiEndpoint.Validate(_settings.BaseUrl, _settings.AllowInsecureLoopbackHttp);
 
         // Every payload leaves through the sanitizer's explicit allowlist. Unknown shapes throw here, before any request.
         var outboundPayload = _sanitizer.Sanitize(pulumiPreviewJson);
 
         try
         {
-            _logger.LogInformation("Sending cost estimation request to {BaseUrl}", _settings.BaseUrl);
+            _logger.LogInformation("Sending cost estimation request to {BaseUrl}", baseUri.GetLeftPart(UriPartial.Path));
 
             var requestedCurrency = CurrencyCode.Normalize(_settings.Currency);
-            var requestUrl = CurrencyCode.WithCurrency(_settings.BaseUrl, requestedCurrency);
+            var requestUrl = CurrencyCode.WithCurrency(baseUri.AbsoluteUri, requestedCurrency);
 
             var content = new StringContent(outboundPayload, Encoding.UTF8, "application/json");
             var response = await _httpClient.PostAsync(requestUrl, content, cancellationToken);
@@ -124,17 +123,16 @@ public class ApiRepository : IApiRepository
     {
         EnsureValidApiKey(apiKey, nameof(apiKey));
 
-        if (string.IsNullOrWhiteSpace(_settings.BaseUrl))
-        {
-            throw new InvalidOperationException("Base URL is not configured");
-        }
+        // HTTPS only (plain HTTP just for explicit local loopback runs), no embedded credentials. Checked before
+        // anything is logged or sent.
+        var baseUri = ApiEndpoint.Validate(_settings.BaseUrl, _settings.AllowInsecureLoopbackHttp);
 
         try
         {
             _logger.LogInformation("Validating license");
 
             // The key travels in a header of this one request: never in the URL, never on the shared client.
-            using var request = new HttpRequestMessage(HttpMethod.Get, new Uri(new Uri(_settings.BaseUrl), "/licensing"));
+            using var request = new HttpRequestMessage(HttpMethod.Get, new Uri(baseUri, "/licensing"));
             request.Headers.Add(ApiKeyHeader, apiKey);
             using var response = await _httpClient.SendAsync(request, cancellationToken);
 

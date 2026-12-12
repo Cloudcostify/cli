@@ -14,6 +14,14 @@ if (args is not ["stack", "export", ..])
     return 2;
 }
 
+// Simulated failure: pulumi's own error text on stderr and a non-zero exit code.
+var failure = Environment.GetEnvironmentVariable("FAKE_PULUMI_STDERR");
+if (!string.IsNullOrEmpty(failure))
+{
+    Console.Error.WriteLine(failure);
+    return int.TryParse(Environment.GetEnvironmentVariable("FAKE_PULUMI_EXIT"), out var code) ? code : 255;
+}
+
 var export = args.Contains("--show-secrets")
     ? Environment.GetEnvironmentVariable("FAKE_PULUMI_EXPORT_DECRYPTED")
     : Environment.GetEnvironmentVariable("FAKE_PULUMI_EXPORT");

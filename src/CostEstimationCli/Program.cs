@@ -31,6 +31,20 @@ class Program
 
             var configuration = BuildConfiguration(currencyOverride);
 
+            // Fail fast on an API URL that may not be used (HTTPS only, no embedded credentials), before any output
+            // or work. ApiRepository enforces the same rule on every request.
+            var estimationSettings = configuration.GetSection(CostEstimationSettings.SectionName).Get<CostEstimationSettings>()
+                ?? new CostEstimationSettings();
+            try
+            {
+                ApiEndpoint.Validate(estimationSettings.BaseUrl, estimationSettings.AllowInsecureLoopbackHttp);
+            }
+            catch (ApiEndpoint.InvalidApiUrlException ex)
+            {
+                ConsoleRenderer.RenderError("Invalid API URL", ex.Message);
+                return 1;
+            }
+
             var pulumiSettings = configuration.GetSection(PulumiSettings.SectionName);
             var isDemoMode = string.Equals(pulumiSettings["DemoMode"], "true", StringComparison.OrdinalIgnoreCase);
 
@@ -208,6 +222,11 @@ class Program
                 logger.LogInformation("Cost estimation completed successfully");
 
             return exitCode;
+        }
+        catch (PulumiExportException ex)
+        {
+            ConsoleRenderer.RenderError($"Pulumi export failed ({ex.ErrorCode})", ex.Message);
+            return 1;
         }
         catch (Exception ex)
         {

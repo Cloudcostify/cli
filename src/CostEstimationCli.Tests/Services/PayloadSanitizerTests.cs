@@ -72,7 +72,7 @@ public class PayloadSanitizerTests
                 ["ssh"] = new JsonObject { ["publicKeys"] = new JsonArray(new JsonObject { ["keyData"] = Marker }) }
             }
         },
-        ["sku"] = new JsonObject { ["name"] = Envelope(Marker), ["tier"] = "[secret]" }
+        ["sku"] = new JsonObject { ["name"] = "Standard", ["tier"] = "Standard", ["note"] = Envelope(Marker), ["owner"] = "[secret]" }
     };
 
     private static JsonObject KeyVaultInputs() => new()
@@ -205,7 +205,7 @@ public class PayloadSanitizerTests
     {
         var handler = new CapturingHandler();
         var settings = Substitute.For<IOptions<CostEstimationSettings>>();
-        settings.Value.Returns(new CostEstimationSettings { BaseUrl = "http://localhost/api/cost-estimates" });
+        settings.Value.Returns(new CostEstimationSettings { BaseUrl = "http://localhost/api/cost-estimates", AllowInsecureLoopbackHttp = true });
         var repository = new ApiRepository(new HttpClient(handler), settings, Substitute.For<ILogger<ApiRepository>>(), new PayloadSanitizer());
         var provider = Substitute.For<IInfrastructureProvider>();
         provider.Name.Returns("pulumi");
@@ -270,13 +270,32 @@ public class PayloadSanitizerTests
             + "\"scale\":{\"minReplicas\":0,\"maxReplicas\":3}},\"configuration\":{\"triggerType\":\"Schedule\","
             + "\"scheduleTriggerConfig\":{\"parallelism\":1}}}}");
         steps[1]!["newState"]!["inputs"]!.ToJsonString().Should().Be(
-            "{\"location\":\"swedencentral\",\"resourceGroupName\":\"rg-vm\",\"vmName\":\"vm\",\"sku\":{},"
+            "{\"location\":\"swedencentral\",\"resourceGroupName\":\"rg-vm\",\"vmName\":\"vm\",\"sku\":{\"name\":\"Standard\",\"tier\":\"Standard\"},"
             + "\"hardwareProfile\":{\"vmSize\":\"Standard_D2s_v5\"},\"osProfile\":{\"linuxConfiguration\":{}}}",
-            "a secret on an allowed path is dropped, and OS configuration is presence-only");
+            "secrets off the allowlist are dropped, and OS configuration is presence-only");
         steps[2]!["newState"]!["inputs"]!["properties"]!.ToJsonString().Should().Be("{\"sku\":{\"name\":\"standard\"}}");
         var lb = steps[3]!["newState"]!["inputs"]!;
         lb["loadBalancingRules"]!.ToJsonString().Should().Be("[{},{}]", "rules are count-only");
         lb["outboundRules"]!.ToJsonString().Should().Be("[{}]");
+    }
+
+    [Test]
+    [Arguments(true)]
+    [Arguments(false)]
+    public async Task ASecretOnAPriceRelevantPathRefusesThePayloadInsteadOfDroppingIt(bool envelope)
+    {
+        var preview = JsonNode.Parse(Preview())!;
+        var steps = preview["steps"]!.AsArray();
+        var vm = steps.Select((step, index) => (step, index))
+            .Single(s => s.step!["newState"]?["type"]?.GetValue<string>() == "azure-native:compute:VirtualMachine");
+        vm.step!["newState"]!["inputs"]!["hardwareProfile"]!["vmSize"] = envelope ? Envelope(Marker) : "[secret]";
+        var (service, handler) = Pipeline(preview.ToJsonString());
+
+        var act = async () => await service.EstimateCostAsync();
+
+        (await act.Should().ThrowAsync<PayloadSanitizer.RefusedPricingInputException>())
+            .Which.Path.Should().Be($"$.steps[{vm.index}].newState.inputs.hardwareProfile.vmSize");
+        handler.Bodies.Should().BeEmpty("a missing VM size would price the VM incompletely");
     }
 
     [Test]

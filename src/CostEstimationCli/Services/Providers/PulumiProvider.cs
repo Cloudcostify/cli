@@ -56,6 +56,12 @@ public class PulumiProvider : IInfrastructureProvider
             _logger.LogDebug("Pulumi stack exported successfully");
             return export;
         }
+        catch (PulumiExportException ex)
+        {
+            // Structured only: the error code and exit code. Pulumi's own output is never logged.
+            _logger.LogError("Failed to export Pulumi stack: {ErrorCode} (exit code {ExitCode})", ex.ErrorCode, ex.ExitCode);
+            throw;
+        }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Failed to export Pulumi stack");

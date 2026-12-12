@@ -56,7 +56,8 @@ public class LicenseValidationTests
         var settings = new Dictionary<string, string?>
         {
             [$"{CostEstimationSettings.SectionName}:BaseUrl"] = baseUrl,
-            ["Logging:LogLevel:Default"] = "Trace"
+            ["Logging:LogLevel:Default"] = "Trace",
+            [$"{CostEstimationSettings.SectionName}:AllowInsecureLoopbackHttp"] = "true"
         };
         foreach (var (key, value) in extra ?? [])
             settings[key] = value;
@@ -154,6 +155,26 @@ public class LicenseValidationTests
         thrown.ToString().Should().NotContain(Key);
         logs.Text.Should().NotContain(Key);
         api.Requests.Should().BeEmpty();
+    }
+
+    [Test]
+    [Arguments(false, "*must use HTTPS*")]
+    [Arguments(true, "*must not contain credentials*")]
+    public async Task AnInsecureOrCredentialCarryingBaseUrlIsRefusedBeforeTheKeyIsSent(bool withCredentials, string message)
+    {
+        await using var api = new LoopbackHttpServer(_ => LoopbackResponse.Json(Authorized));
+        var authority = api.Origin["http://".Length..];
+        var (repository, logs, provider) = Compose(withCredentials ? $"http://svc:{Key}@{authority}" : api.Origin, new()
+        {
+            [$"{CostEstimationSettings.SectionName}:AllowInsecureLoopbackHttp"] = withCredentials ? "true" : "false"
+        });
+        await using var _ = provider;
+
+        var act = async () => await repository.ValidateLicenseAsync(Key);
+
+        (await act.Should().ThrowAsync<ApiEndpoint.InvalidApiUrlException>()).WithMessage(message).Which.ToString().Should().NotContain(Key);
+        api.Requests.Should().BeEmpty();
+        logs.Text.Should().NotContain(Key);
     }
 
     [Test]

@@ -35,7 +35,7 @@ public class CurrencyTests
     private static ApiRepository Repository(CapturingHandler handler, string? currency, string baseUrl = "http://localhost/api/cost-estimates")
     {
         var settings = Substitute.For<IOptions<CostEstimationSettings>>();
-        settings.Value.Returns(new CostEstimationSettings { BaseUrl = baseUrl, Currency = currency });
+        settings.Value.Returns(new CostEstimationSettings { BaseUrl = baseUrl, Currency = currency, AllowInsecureLoopbackHttp = true });
         return new ApiRepository(new HttpClient(handler), settings, Substitute.For<ILogger<ApiRepository>>(), new PayloadSanitizer());
     }
 

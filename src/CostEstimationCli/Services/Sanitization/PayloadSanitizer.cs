@@ -13,16 +13,19 @@ namespace CostEstimationCli.Services.Sanitization;
 /// <remarks>
 /// The structural allowlist is the control. Rules, applied in this order:
 /// <list type="number">
-/// <item>Only listed paths are copied, and each kept value must match the type of its path (token, location, resource
-/// path, bounded number, bool). A mismatch drops that value; the API then treats the field as missing, which fails
-/// closed. Pulumi secret envelopes and masked <c>"[secret]"</c> values are dropped, also on an allowed path.</item>
-/// <item>Inputs and IDs are only sent for providers the API prices (azure-native, azuread, databricks). Resources of
-/// other providers keep only urn, type and op, so the API can report them as unsupported.</item>
+/// <item>Only listed input paths are copied. Everything off the list is dropped; the API does not read it, so
+/// dropping it cannot change an estimate (verified by response parity over the API's regression cases).</item>
+/// <item>Nothing the API needs is ever dropped silently. A potentially billable resource with an invalid identity
+/// (URN, type, ID) or structure, and any value on a listed path that is a Pulumi secret or does not match its type
+/// (token, region, resource path, bounded number, bool, list), refuses the whole payload with
+/// <see cref="RefusedPricingInputException"/>: no partial estimate is shown. JSON null means "not set", and Pulumi's
+/// unknown placeholder is passed on unchanged, exactly as the raw payload carried them.</item>
+/// <item>Resources of providers the API does not price keep only urn, type and custom, so the API reports them as
+/// unsupported. The stack and provider resources (type <c>pulumi:*</c>) are never billable and are left out.</item>
 /// <item>Payloads of any other shape are refused before a request is made.</item>
-/// <item>Defense in depth only: every string that survives the allowlist is also checked against known secret shapes
-/// (token prefixes, JWTs, connection-string keys, PEM headers, long high-entropy strings). A hit refuses the whole
-/// payload; the error names the JSON path, never the value. This heuristic is not what keeps secrets out; the
-/// allowlist is.</item>
+/// <item>Defense in depth only: every string that is sent is also checked against known secret shapes (token prefixes,
+/// JWTs, connection-string keys, PEM headers, long high-entropy strings). A hit refuses the payload; the error names
+/// the JSON path, never the value. The allowlist, not this heuristic, is what keeps secrets out.</item>
 /// </list>
 /// The list is data, not pricing logic: it names only the input paths the estimation API reads (verified against the
 /// API's code and its response parity), so free-text fields the API ignores, such as image publisher, image version
@@ -125,7 +128,6 @@ public sealed class PayloadSanitizer : IPayloadSanitizer
     private static readonly Regex GuidShape = new("^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\\z", RegexOptions.CultureInvariant);
     private static readonly Regex ArmIdShape = new("^/subscriptions/[^/]+(/[^/]+)*\\z", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
     private static readonly Regex LakebaseIdShape = new("^projects/[^/]+(/[^/]+)*\\z", RegexOptions.CultureInvariant);
-    private static readonly Regex EntraIdShape = new("^(/?[A-Za-z]+/)?[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\\z", RegexOptions.CultureInvariant);
 
     private static readonly Regex SecretShape = new(
         "^(gh[pousr]_|github_pat_|glpat-|xox[abprs]-|AKIA|ASIA|sk-|sk_live_|rk_live_|AIza|cc_live_|cc_test_)"
@@ -136,14 +138,26 @@ public sealed class PayloadSanitizer : IPayloadSanitizer
 
     private static readonly Regex KeyAlphabet = new("^[A-Za-z0-9+/=_-]+\\z", RegexOptions.CultureInvariant);
 
-    /// <summary>Thrown when a payload is not a Pulumi preview or stack export. Nothing is sent.</summary>
+    /// <summary>Pulumi's placeholder for a value that is not known until deployment. It is public and carries no data.</summary>
+    public const string UnknownValue = "04da6b54-80e4-46f7-96ec-b56ff0331ba9";
+
+    /// <summary>Thrown when a payload cannot be sent safely or completely. Nothing is sent.</summary>
     public class UnsupportedPayloadException(string message) : InvalidOperationException(message);
 
-    /// <summary>Thrown when an otherwise allowed value looks like a secret. The message names the path only.</summary>
-    public sealed class SecretValueException(string path)
-        : UnsupportedPayloadException($"A value at '{path}' looks like a secret; nothing was sent.")
+    /// <summary>
+    /// Thrown when a value the API needs for pricing, or the identity or structure of a resource, is invalid, so
+    /// sending the rest would risk an incomplete estimate. The message names the JSON path, never the value.
+    /// </summary>
+    public class RefusedPricingInputException(string path, string reason)
+        : UnsupportedPayloadException($"The value at '{path}' {reason}. Nothing was sent, so no partial estimate is shown.")
     {
         public string Path { get; } = path;
+    }
+
+    /// <summary>Thrown when a value looks like a secret. The message names the path only.</summary>
+    public sealed class SecretValueException(string path)
+        : RefusedPricingInputException(path, "looks like a secret")
+    {
     }
 
     public string Sanitize(string json)
@@ -162,50 +176,65 @@ public sealed class PayloadSanitizer : IPayloadSanitizer
             throw new UnsupportedPayloadException("The infrastructure payload is not a Pulumi preview or stack export; nothing was sent.");
 
         var result = new JsonObject();
-        if (source["config"] is JsonObject config)
+        if (source["config"] is { } configNode)
         {
+            if (configNode is not JsonObject config)
+                throw new RefusedPricingInputException("$.config", "is not an object");
             var projectedConfig = new JsonObject();
-            if (Checked(config["azure-native:location"], Kind.Location, "$.config['azure-native:location']") is { } location)
-                projectedConfig["azure-native:location"] = location;
-            if (Text(config["azure-native:subscriptionId"], "$.config['azure-native:subscriptionId']") is { } subscription
-                && GuidShape.IsMatch(subscription))
+            if (Present(config["azure-native:location"], "$.config['azure-native:location']") is { } locationNode)
+                projectedConfig["azure-native:location"] = Checked(locationNode, Kind.Location, "$.config['azure-native:location']");
+            if (Present(config["azure-native:subscriptionId"], "$.config['azure-native:subscriptionId']") is { } subscriptionNode)
+            {
+                const string at = "$.config['azure-native:subscriptionId']";
+                var subscription = Text(subscriptionNode, at);
+                if (subscription is null || !(GuidShape.IsMatch(subscription) || subscription == UnknownValue))
+                    throw new RefusedPricingInputException(at, "is not a subscription GUID");
                 projectedConfig["azure-native:subscriptionId"] = subscription;
+            }
             if (projectedConfig.Count > 0)
                 result["config"] = projectedConfig;
         }
 
         var shapeRecognized = false;
-        if (source["steps"] is JsonArray steps)
+        if (source["steps"] is { } stepsNode)
         {
+            if (stepsNode is not JsonArray steps)
+                throw new RefusedPricingInputException("$.steps", "is not an array");
             shapeRecognized = true;
             var projectedSteps = new JsonArray();
-            var index = 0;
-            foreach (var step in steps.OfType<JsonObject>())
+            for (var index = 0; index < steps.Count; index++)
             {
-                var at = $"$.steps[{index++}]";
+                var at = $"$.steps[{index}]";
+                if (steps[index] is not JsonObject step)
+                    throw new RefusedPricingInputException(at, "is not a resource step");
                 var urn = Urn(step["urn"], $"{at}.urn");
-                if (urn is null || IsPulumiInternalUrn(urn))
+                if (IsPulumiInternalUrn(urn))
                     continue;
-                var projected = new JsonObject();
-                if (Text(step["op"], $"{at}.op") is { } op && Operations.Contains(op))
-                    projected["op"] = op;
-                projected["urn"] = urn;
-                if (ProjectResource(step["newState"] as JsonObject, $"{at}.newState") is { } state && !IsPulumiInternal(state))
-                    projected["newState"] = state;
+                var op = Text(step["op"], $"{at}.op");
+                if (op is null || !Operations.Contains(op))
+                    throw new RefusedPricingInputException($"{at}.op", "is not a known Pulumi operation");
+                var projected = new JsonObject { ["op"] = op, ["urn"] = urn };
+                if (Present(step["newState"], $"{at}.newState") is { } newState)
+                    projected["newState"] = ProjectResource(newState, $"{at}.newState", urn);
                 projectedSteps.Add(projected);
             }
             result["steps"] = projectedSteps;
         }
 
-        if (source["deployment"] is JsonObject deployment && deployment["resources"] is JsonArray resources)
+        if (source["deployment"] is JsonObject deployment && deployment["resources"] is { } resourcesNode)
         {
+            if (resourcesNode is not JsonArray resources)
+                throw new RefusedPricingInputException("$.deployment.resources", "is not an array");
             shapeRecognized = true;
             var projectedResources = new JsonArray();
-            var index = 0;
-            foreach (var resource in resources.OfType<JsonObject>())
-                if (ProjectResource(resource, $"$.deployment.resources[{index++}]") is { } projected
-                    && projected["urn"] is not null && !IsPulumiInternal(projected))
-                    projectedResources.Add(projected);
+            for (var index = 0; index < resources.Count; index++)
+            {
+                var at = $"$.deployment.resources[{index}]";
+                var urn = Urn((resources[index] as JsonObject)?["urn"], $"{at}.urn");
+                if (IsPulumiInternalUrn(urn))
+                    continue;
+                projectedResources.Add(ProjectResource(resources[index]!, at, urn));
+            }
             result["deployment"] = new JsonObject { ["resources"] = projectedResources };
         }
 
@@ -216,29 +245,43 @@ public sealed class PayloadSanitizer : IPayloadSanitizer
         return result.ToJsonString();
     }
 
-    private static JsonObject? ProjectResource(JsonObject? resource, string at)
+    /// <summary>
+    /// A resource of a step's new state or a stack export. Its identity (urn, type) must be valid, and for priced
+    /// providers every allowlisted value that is present must be valid; otherwise the payload is refused.
+    /// </summary>
+    private static JsonObject ProjectResource(JsonNode node, string at, string urn)
     {
-        if (resource is null || IsSecret(resource))
-            return null;
-        var projected = new JsonObject();
-        var urn = Urn(resource["urn"], $"{at}.urn");
-        if (urn is not null)
-            projected["urn"] = urn;
-        var type = Text(resource["type"], $"{at}.type");
-        if (type is not null && TypeShape.IsMatch(type))
-            projected["type"] = type;
-        if (resource["custom"] is JsonValue custom && custom.GetValueKind() is JsonValueKind.True or JsonValueKind.False)
-            projected["custom"] = custom.GetValueKind() == JsonValueKind.True;
+        if (node is not JsonObject resource)
+            throw new RefusedPricingInputException(at, "is not a resource object");
+        if (IsSecret(resource))
+            throw new RefusedPricingInputException(at, "is a Pulumi secret and cannot be priced");
 
-        // Inputs and IDs only for providers the API prices; anything else is reported as unsupported by the API.
-        if (type is null || !PricedProviderPrefixes.Any(prefix => type.StartsWith(prefix, StringComparison.Ordinal)))
+        var type = Text(resource["type"], $"{at}.type");
+        if (type is null || !TypeShape.IsMatch(type))
+            throw new RefusedPricingInputException($"{at}.type", "is not a valid resource type");
+        var projected = new JsonObject { ["urn"] = urn, ["type"] = type };
+        if (Present(resource["custom"], $"{at}.custom") is { } custom)
+            projected["custom"] = custom is JsonValue value && value.GetValueKind() is JsonValueKind.True or JsonValueKind.False
+                ? value.GetValueKind() == JsonValueKind.True
+                : throw new RefusedPricingInputException($"{at}.custom", "is not a boolean");
+
+        // Providers the API does not price keep only their identity; the API reports them as unsupported (visible,
+        // never silently priced at zero). Their inputs are not read by the API, so nothing of them is sent.
+        if (!PricedProviderPrefixes.Any(prefix => type.StartsWith(prefix, StringComparison.Ordinal)))
             return projected;
 
-        if (Text(resource["id"], $"{at}.id") is { } id && id.Length <= 1024
-            && (ArmIdShape.IsMatch(id) || LakebaseIdShape.IsMatch(id) || EntraIdShape.IsMatch(id)) && PathShape.IsMatch(id))
-            projected["id"] = id;
-        if (resource["inputs"] is JsonObject inputs && !IsSecret(inputs))
-            projected["inputs"] = ProjectObject(inputs, InputTree, $"{at}.inputs");
+        if (Present(resource["id"], $"{at}.id") is { } idNode)
+        {
+            var id = Text(idNode, $"{at}.id");
+            if (id is null || id.Length > 1024 || !(id.Length == 0 || id == UnknownValue || PathShape.IsMatch(id)))
+                throw new RefusedPricingInputException($"{at}.id", "is not a valid resource ID");
+            if (id.Length > 0)
+                projected["id"] = id;
+        }
+        if (Present(resource["inputs"], $"{at}.inputs") is { } inputs)
+            projected["inputs"] = inputs is JsonObject inputObject
+                ? ProjectObject(inputObject, InputTree, $"{at}.inputs")
+                : throw new RefusedPricingInputException($"{at}.inputs", "is not an object");
         return projected;
     }
 
@@ -247,88 +290,108 @@ public sealed class PayloadSanitizer : IPayloadSanitizer
         var result = new JsonObject();
         foreach (var (key, child) in node.Children)
         {
-            var value = source[key];
-            if (value is null || IsSecret(value))
-                continue;
-
             var path = $"{at}.{key}";
-            var projected = child.IsArray ? ProjectArray(value, child, path) : ProjectValue(value, child, path);
-            if (projected is not null)
-                result[key] = projected;
+            if (Present(source[key], path) is not { } value)
+                continue;
+            result[key] = child.IsArray ? ProjectArray(value, child, path) : ProjectValue(value, child, path);
         }
         return result;
     }
 
-    private static JsonNode? ProjectArray(JsonNode value, PathNode node, string at)
+    private static JsonArray ProjectArray(JsonNode value, PathNode node, string at)
     {
         if (value is not JsonArray array)
-            return null;
+            throw new RefusedPricingInputException(at, "is not a list");
         var result = new JsonArray();
-        var index = 0;
-        foreach (var element in array)
+        for (var index = 0; index < array.Count; index++)
         {
-            var path = $"{at}[{index++}]";
-            if (element is null || IsSecret(element))
-                continue;
-            if (ProjectValue(element, node, path) is { } projected)
-                result.Add(projected);
+            var path = $"{at}[{index}]";
+            if (Present(array[index], path) is not { } element)
+                throw new RefusedPricingInputException(path, "is empty");
+            result.Add(ProjectValue(element, node, path));
         }
         return result;
     }
 
-    private static JsonNode? ProjectValue(JsonNode value, PathNode node, string at)
+    private static JsonNode ProjectValue(JsonNode value, PathNode node, string at)
     {
+        if (value is JsonValue unknown && unknown.GetValueKind() == JsonValueKind.String && unknown.GetValue<string>() == UnknownValue)
+            return UnknownValue;
         if (node.Kind is { } kind)
             return kind switch
             {
-                Kind.PresenceOnly => value is JsonObject ? new JsonObject() : null,
-                Kind.CountOnly => value is JsonArray list ? new JsonArray(list.Select(_ => (JsonNode?)new JsonObject()).ToArray()) : null,
-                _ when value is JsonArray list => CheckedList(list, kind, at),
+                Kind.PresenceOnly => value is JsonObject ? new JsonObject() : throw new RefusedPricingInputException(at, "is not an object"),
+                Kind.CountOnly => value is JsonArray list
+                    ? new JsonArray(list.Select(_ => (JsonNode?)new JsonObject()).ToArray())
+                    : throw new RefusedPricingInputException(at, "is not a list"),
+                _ when value is JsonArray list => new JsonArray(list.Select((item, index) =>
+                    (JsonNode?)Checked(Present(item, $"{at}[{index}]") ?? throw new RefusedPricingInputException($"{at}[{index}]", "is empty"),
+                        kind, $"{at}[{index}]")).ToArray()),
                 _ => Checked(value, kind, at)
             };
-        return value is JsonObject obj ? ProjectObject(obj, node, at) : null;
+        return value is JsonObject obj ? ProjectObject(obj, node, at) : throw new RefusedPricingInputException(at, "is not an object");
     }
 
-    private static JsonArray? CheckedList(JsonArray list, Kind kind, string at)
+    /// <summary>
+    /// The node, or null when it is absent or JSON null (not set). A secret on an allowlisted path cannot be priced, so
+    /// it refuses the payload instead of silently becoming a missing value.
+    /// </summary>
+    private static JsonNode? Present(JsonNode? node, string at)
     {
-        var values = list.Select((item, index) => Checked(item, kind, $"{at}[{index}]")).ToArray();
-        return values.All(value => value is not null) ? new JsonArray(values) : null;
-    }
-
-    /// <summary>A value of the expected type, or null (dropped). Secret-shaped strings refuse the payload.</summary>
-    private static JsonValue? Checked(JsonNode? node, Kind kind, string at)
-    {
-        if (node is not JsonValue value)
+        if (node is null)
             return null;
-        switch (value.GetValueKind())
-        {
-            case JsonValueKind.String:
-                var text = Text(value, at);
-                return text is not null && kind switch
-                {
-                    Kind.Token => TokenShape.IsMatch(text),
-                    Kind.Location => LocationShape.IsMatch(text),
-                    Kind.ResourcePath => text.Length <= 1024 && PathShape.IsMatch(text),
-                    _ => false
-                } ? JsonValue.Create(text) : null;
-            case JsonValueKind.Number when kind == Kind.Number:
-                return value.TryGetValue<decimal>(out var number) && number is >= -1_000_000_000_000m and <= 1_000_000_000_000m
-                    ? JsonValue.Create(number) : null;
-            case JsonValueKind.True or JsonValueKind.False when kind == Kind.Bool:
-                return JsonValue.Create(value.GetValueKind() == JsonValueKind.True);
-            default:
-                return null;
-        }
+        if (IsSecret(node) || node is JsonValue masked && masked.GetValueKind() == JsonValueKind.String && masked.GetValue<string>() == MaskedSecret)
+            throw new RefusedPricingInputException(at, "is a Pulumi secret and cannot be priced");
+        return node;
     }
 
-    /// <summary>The string value, checked for secret shapes; null for a non-string or the masked "[secret]".</summary>
+    /// <summary>The value, type-checked. A value that does not match refuses the payload.</summary>
+    private static JsonValue Checked(JsonNode node, Kind kind, string at)
+    {
+        if (node is JsonValue value)
+        {
+            switch (value.GetValueKind())
+            {
+                case JsonValueKind.String:
+                    var text = Text(value, at)!;
+                    if (text == UnknownValue)
+                        return JsonValue.Create(text);
+                    if (kind switch
+                        {
+                            Kind.Token => TokenShape.IsMatch(text),
+                            Kind.Location => LocationShape.IsMatch(text),
+                            Kind.ResourcePath => text.Length <= 1024 && PathShape.IsMatch(text),
+                            _ => false
+                        })
+                        return JsonValue.Create(text);
+                    break;
+                case JsonValueKind.Number when kind == Kind.Number:
+                    if (value.TryGetValue<decimal>(out var number) && number is >= -1_000_000_000_000m and <= 1_000_000_000_000m)
+                        return JsonValue.Create(number);
+                    break;
+                case JsonValueKind.True or JsonValueKind.False when kind == Kind.Bool:
+                    return JsonValue.Create(value.GetValueKind() == JsonValueKind.True);
+            }
+        }
+        throw new RefusedPricingInputException(at, $"is not a valid {KindName(kind)}");
+    }
+
+    private static string KindName(Kind kind) => kind switch
+    {
+        Kind.Token => "name or SKU token",
+        Kind.Location => "region",
+        Kind.ResourcePath => "resource path",
+        Kind.Number => "number in range",
+        Kind.Bool => "boolean",
+        _ => "value"
+    };
+
+    /// <summary>The string value, checked for secret shapes; null for a non-string.</summary>
     private static string? Text(JsonNode? node, string at)
     {
         if (node is not JsonValue value || value.GetValueKind() != JsonValueKind.String)
             return null;
         var text = value.GetValue<string>();
-        if (text == MaskedSecret)
-            return null;
         if (LooksLikeSecret(text))
             throw new SecretValueException(at);
         return text;
@@ -360,25 +423,28 @@ public sealed class PayloadSanitizer : IPayloadSanitizer
         return entropy >= 4.0;
     }
 
-    private static string? Urn(JsonNode? node, string at)
+
+    /// <summary>A valid URN; a missing or malformed URN is an invalid resource identity and refuses the payload.</summary>
+    private static string Urn(JsonNode? node, string at)
     {
         var urn = Text(node, at);
         if (urn is null || urn.Length > 1024)
-            return null;
+            throw new RefusedPricingInputException(at, "is not a valid Pulumi URN");
         var parts = urn.Split("::");
         return parts.Length == 4 && parts[0].StartsWith("urn:pulumi:", StringComparison.Ordinal)
             && TokenShape.IsMatch(parts[0][11..]) && TokenShape.IsMatch(parts[1])
             && parts[2].Split('$').All(TypeShape.IsMatch) && TokenShape.IsMatch(parts[3])
-            ? urn : null;
+            ? urn : throw new RefusedPricingInputException(at, "is not a valid Pulumi URN");
     }
 
     private static bool IsSecret(JsonNode node) => node is JsonObject obj && obj.ContainsKey(SecretSignatureKey);
 
-    private static bool IsPulumiInternal(JsonObject state) =>
-        state["type"] is JsonValue type && type.GetValue<string>().StartsWith("pulumi:", StringComparison.Ordinal);
-
+    /// <summary>The stack itself and provider resources (type <c>pulumi:*</c>): never billable, never sent.</summary>
     private static bool IsPulumiInternalUrn(string urn) =>
-        urn.Split("::") is { Length: 4 } parts && parts[2].Split('$')[^1].StartsWith("pulumi:", StringComparison.Ordinal);
+        urn.Split("::")[2].Split('$')[^1].StartsWith("pulumi:", StringComparison.Ordinal);
+
+    /// <summary>The allowlisted input paths (for tests that check nothing present on them is ever dropped).</summary>
+    internal static IReadOnlyList<string> AllowlistedInputPaths => InputPaths.Select(p => p.Path).ToArray();
 
     private sealed class PathNode
     {
