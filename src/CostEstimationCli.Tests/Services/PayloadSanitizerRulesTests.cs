@@ -12,13 +12,13 @@ public class PayloadSanitizerRulesTests
     private const string Urn = "urn:pulumi:dev::proj::azure-native:compute:VirtualMachine::vm";
 
     private static string Export(JsonObject inputs, string type = "azure-native:compute:VirtualMachine", string? id = null,
-        string urn = Urn) => new JsonObject
+        string? urn = null) => new JsonObject
     {
         ["deployment"] = new JsonObject
         {
             ["resources"] = new JsonArray(new JsonObject
             {
-                ["urn"] = urn,
+                ["urn"] = urn ?? $"urn:pulumi:dev::proj::{type}::r",
                 ["type"] = type,
                 ["custom"] = true,
                 ["id"] = id,
@@ -201,6 +201,92 @@ public class PayloadSanitizerRulesTests
         act.Should().Throw<PayloadSanitizer.RefusedPricingInputException>().Which.Path.Should().Be(path);
     }
 
+    private const string ProviderUrn = "urn:pulumi:dev::proj::pulumi:providers:azure-native::default";
+    private const string StackUrn = "urn:pulumi:dev::proj::pulumi:pulumi:Stack::proj-dev";
+
+    private static string StepWithState(string urn, string stateUrn, string type, string op = "create") =>
+        $"{{\"steps\":[{{\"op\":\"{op}\",\"urn\":\"{urn}\",\"newState\":{{\"urn\":\"{stateUrn}\",\"type\":\"{type}\",\"custom\":true,\"inputs\":{{\"location\":\"westeurope\"}}}}}}]}}";
+
+    private static string ExportResource(string urn, string type) =>
+        $"{{\"deployment\":{{\"resources\":[{{\"urn\":\"{urn}\",\"type\":\"{type}\",\"inputs\":{{}}}}]}}}}";
+
+    public static IEnumerable<(string Payload, string Path)> InconsistentIdentities() =>
+    [
+        (StepWithState(Urn, "urn:pulumi:dev::proj::azure-native:compute:VirtualMachine::other", "azure-native:compute:VirtualMachine"), "$.steps[0].newState.urn"),
+        (StepWithState(Urn, Urn, "azure-native:compute:VirtualMachineScaleSet"), "$.steps[0].newState.type"),
+        // A billable resource must not pass as an internal Pulumi resource, in either direction.
+        (StepWithState(Urn, Urn, "pulumi:providers:azure-native"), "$.steps[0].newState.type"),
+        (StepWithState(ProviderUrn, ProviderUrn, "azure-native:compute:VirtualMachine"), "$.steps[0].newState.type"),
+        (StepWithState(StackUrn, Urn, "azure-native:compute:VirtualMachine"), "$.steps[0].newState.urn"),
+        (ExportResource(Urn, "azure-native:compute:VirtualMachineScaleSet"), "$.deployment.resources[0].type"),
+        (ExportResource(StackUrn, "azure-native:compute:VirtualMachine"), "$.deployment.resources[0].type"),
+        (ExportResource(Urn, "pulumi:pulumi:Stack"), "$.deployment.resources[0].type")
+    ];
+
+    [Test]
+    [MethodDataSource(nameof(InconsistentIdentities))]
+    public void AnInconsistentUrnOrTypeRefusesThePayloadBeforeTheResourceIsClassified(string payload, string path)
+    {
+        var act = () => new PayloadSanitizer().Sanitize(payload);
+
+        act.Should().Throw<PayloadSanitizer.RefusedPricingInputException>().Which.Path.Should().Be(path);
+    }
+
+    [Test]
+    public void ConsistentInternalResourcesAreStillLeftOut()
+    {
+        var sent = JsonNode.Parse(new PayloadSanitizer().Sanitize(
+            "{\"steps\":[" + StepWithState(ProviderUrn, ProviderUrn, "pulumi:providers:azure-native")[10..^2] + ","
+            + "{\"op\":\"create\",\"urn\":\"" + StackUrn + "\"},"
+            + StepWithState(Urn, Urn, "azure-native:compute:VirtualMachine")[10..^2] + "]}"))!;
+
+        sent["steps"]!.AsArray().Select(step => step!["urn"]!.GetValue<string>()).Should().Equal(Urn);
+    }
+
+    [Test]
+    [Arguments("create")]
+    [Arguments("update")]
+    [Arguments("same")]
+    [Arguments("replace")]
+    [Arguments("create-replacement")]
+    [Arguments("import")]
+    [Arguments("read")]
+    [Arguments("refresh")]
+    public void AStepPricedFromItsNewStateMustCarryOne(string op)
+    {
+        foreach (var payload in new[]
+                 {
+                     $"{{\"steps\":[{{\"op\":\"{op}\",\"urn\":\"{Urn}\"}}]}}",
+                     $"{{\"steps\":[{{\"op\":\"{op}\",\"urn\":\"{Urn}\",\"newState\":null}}]}}"
+                 })
+        {
+            var act = () => new PayloadSanitizer().Sanitize(payload);
+
+            act.Should().Throw<PayloadSanitizer.RefusedPricingInputException>().Which.Path.Should().Be("$.steps[0].newState");
+        }
+    }
+
+    [Test]
+    [Arguments("delete")]
+    [Arguments("delete-replaced")]
+    [Arguments("discard")]
+    [Arguments("discard-replaced")]
+    [Arguments("remove-pending-replace")]
+    public void DeleteOperationsWithoutANewStateAreKept(string op)
+    {
+        var sent = JsonNode.Parse(new PayloadSanitizer().Sanitize($"{{\"steps\":[{{\"op\":\"{op}\",\"urn\":\"{Urn}\",\"oldState\":{{\"x\":1}}}}]}}"))!;
+
+        sent["steps"]!.ToJsonString().Should().Be($"[{{\"op\":\"{op}\",\"urn\":\"{Urn}\"}}]");
+    }
+
+    [Test]
+    public void AnExplicitNullInConfigIsPassedOnUnchanged()
+    {
+        var sent = JsonNode.Parse(new PayloadSanitizer().Sanitize("{\"config\":{\"azure-native:location\":null},\"steps\":[]}"))!;
+
+        sent["config"]!.ToJsonString().Should().Be("{\"azure-native:location\":null}");
+    }
+
     [Test]
     public void PulumiUnknownValuesAndExplicitNullsAreNotTreatedAsInvalid()
     {
@@ -209,9 +295,9 @@ public class PayloadSanitizerRulesTests
             + "\"sku\":{\"capacity\":\"" + PayloadSanitizer.UnknownValue + "\",\"tier\":null}}").AsObject()))["inputs"]!;
 
         inputs.ToJsonString().Should().Be(
-            "{\"location\":\"swedencentral\",\"sku\":{\"capacity\":\"" + PayloadSanitizer.UnknownValue + "\"},"
+            "{\"location\":\"swedencentral\",\"sku\":{\"tier\":null,\"capacity\":\"" + PayloadSanitizer.UnknownValue + "\"},"
             + "\"vnetConfiguration\":{\"infrastructureSubnetId\":\"" + PayloadSanitizer.UnknownValue + "\"}}",
-            "an unknown is passed on so the API can report it; a JSON null means not set");
+            "an unknown and an explicit null are passed on unchanged, exactly as the raw payload carried them");
     }
 
     [Test]

@@ -18,8 +18,13 @@ namespace CostEstimationCli.Services.Sanitization;
 /// <item>Nothing the API needs is ever dropped silently. A potentially billable resource with an invalid identity
 /// (URN, type, ID) or structure, and any value on a listed path that is a Pulumi secret or does not match its type
 /// (token, region, resource path, bounded number, bool, list), refuses the whole payload with
-/// <see cref="RefusedPricingInputException"/>: no partial estimate is shown. JSON null means "not set", and Pulumi's
-/// unknown placeholder is passed on unchanged, exactly as the raw payload carried them.</item>
+/// <see cref="RefusedPricingInputException"/>: no partial estimate is shown. A resource's identity must be consistent:
+/// a step's <c>newState.urn</c> (when present) must equal the step URN, and the resource type must equal the type the
+/// URN names, before the resource is classified. A step whose operation is priced from its new state (anything but the
+/// delete family) must carry one. On an allowlisted path, an explicit JSON <c>null</c> and Pulumi's unknown
+/// placeholder are both passed on unchanged, exactly as the raw payload carried them; an absent field stays absent.
+/// (A null element inside a list, and a null <c>id</c>, <c>custom</c> or <c>inputs</c>, are not values on an allowlisted
+/// path: the first refuses, the others count as absent.)</item>
 /// <item>Resources of providers the API does not price keep only urn, type and custom, so the API reports them as
 /// unsupported. The stack and provider resources (type <c>pulumi:*</c>) are never billable and are left out.</item>
 /// <item>Payloads of any other shape are refused before a request is made.</item>
@@ -47,6 +52,16 @@ public sealed class PayloadSanitizer : IPayloadSanitizer
     {
         "same", "create", "update", "delete", "replace", "create-replacement", "delete-replaced", "read",
         "read-replacement", "refresh", "discard", "discard-replaced", "remove-pending-replace", "import",
+        "import-replacement"
+    };
+
+    /// <summary>
+    /// Operations whose new state is what gets priced. Only the delete family (delete, delete-replaced, discard,
+    /// discard-replaced, remove-pending-replace) legitimately has no new state.
+    /// </summary>
+    private static readonly HashSet<string> OperationsWithNewState = new(StringComparer.Ordinal)
+    {
+        "same", "create", "update", "replace", "create-replacement", "read", "read-replacement", "refresh", "import",
         "import-replacement"
     };
 
@@ -183,6 +198,8 @@ public sealed class PayloadSanitizer : IPayloadSanitizer
             var projectedConfig = new JsonObject();
             if (Present(config["azure-native:location"], "$.config['azure-native:location']") is { } locationNode)
                 projectedConfig["azure-native:location"] = Checked(locationNode, Kind.Location, "$.config['azure-native:location']");
+            else if (config.ContainsKey("azure-native:location"))
+                projectedConfig["azure-native:location"] = null;
             if (Present(config["azure-native:subscriptionId"], "$.config['azure-native:subscriptionId']") is { } subscriptionNode)
             {
                 const string at = "$.config['azure-native:subscriptionId']";
@@ -191,6 +208,8 @@ public sealed class PayloadSanitizer : IPayloadSanitizer
                     throw new RefusedPricingInputException(at, "is not a subscription GUID");
                 projectedConfig["azure-native:subscriptionId"] = subscription;
             }
+            else if (config.ContainsKey("azure-native:subscriptionId"))
+                projectedConfig["azure-native:subscriptionId"] = null;
             if (projectedConfig.Count > 0)
                 result["config"] = projectedConfig;
         }
@@ -208,14 +227,23 @@ public sealed class PayloadSanitizer : IPayloadSanitizer
                 if (steps[index] is not JsonObject step)
                     throw new RefusedPricingInputException(at, "is not a resource step");
                 var urn = Urn(step["urn"], $"{at}.urn");
-                if (IsPulumiInternalUrn(urn))
-                    continue;
                 var op = Text(step["op"], $"{at}.op");
                 if (op is null || !Operations.Contains(op))
                     throw new RefusedPricingInputException($"{at}.op", "is not a known Pulumi operation");
                 var projected = new JsonObject { ["op"] = op, ["urn"] = urn };
                 if (Present(step["newState"], $"{at}.newState") is { } newState)
-                    projected["newState"] = ProjectResource(newState, $"{at}.newState", urn);
+                {
+                    // Identity is checked (newState urn and type against the step URN) before the resource is
+                    // classified, so a resource cannot pass as an internal Pulumi resource, or as another type.
+                    var state = ProjectResource(newState, $"{at}.newState", urn);
+                    if (IsPulumiInternalType(state["type"]!.GetValue<string>()))
+                        continue;
+                    projected["newState"] = state;
+                }
+                else if (IsPulumiInternalType(UrnType(urn)))
+                    continue;
+                else if (OperationsWithNewState.Contains(op))
+                    throw new RefusedPricingInputException($"{at}.newState", $"is required for a '{op}' step");
                 projectedSteps.Add(projected);
             }
             result["steps"] = projectedSteps;
@@ -231,9 +259,9 @@ public sealed class PayloadSanitizer : IPayloadSanitizer
             {
                 var at = $"$.deployment.resources[{index}]";
                 var urn = Urn((resources[index] as JsonObject)?["urn"], $"{at}.urn");
-                if (IsPulumiInternalUrn(urn))
-                    continue;
-                projectedResources.Add(ProjectResource(resources[index]!, at, urn));
+                var resource = ProjectResource(resources[index]!, at, urn);
+                if (!IsPulumiInternalType(resource["type"]!.GetValue<string>()))
+                    projectedResources.Add(resource);
             }
             result["deployment"] = new JsonObject { ["resources"] = projectedResources };
         }
@@ -256,9 +284,13 @@ public sealed class PayloadSanitizer : IPayloadSanitizer
         if (IsSecret(resource))
             throw new RefusedPricingInputException(at, "is a Pulumi secret and cannot be priced");
 
+        if (Present(resource["urn"], $"{at}.urn") is { } ownUrn && Text(ownUrn, $"{at}.urn") != urn)
+            throw new RefusedPricingInputException($"{at}.urn", "does not match the step's URN");
         var type = Text(resource["type"], $"{at}.type");
         if (type is null || !TypeShape.IsMatch(type))
             throw new RefusedPricingInputException($"{at}.type", "is not a valid resource type");
+        if (type != UrnType(urn))
+            throw new RefusedPricingInputException($"{at}.type", "does not match the resource type in the URN");
         var projected = new JsonObject { ["urn"] = urn, ["type"] = type };
         if (Present(resource["custom"], $"{at}.custom") is { } custom)
             projected["custom"] = custom is JsonValue value && value.GetValueKind() is JsonValueKind.True or JsonValueKind.False
@@ -292,7 +324,13 @@ public sealed class PayloadSanitizer : IPayloadSanitizer
         {
             var path = $"{at}.{key}";
             if (Present(source[key], path) is not { } value)
+            {
+                // Explicit JSON null is passed on unchanged, so the API sees what the raw payload carried; an absent
+                // field stays absent.
+                if (source.ContainsKey(key))
+                    result[key] = null;
                 continue;
+            }
             result[key] = child.IsArray ? ProjectArray(value, child, path) : ProjectValue(value, child, path);
         }
         return result;
@@ -333,8 +371,9 @@ public sealed class PayloadSanitizer : IPayloadSanitizer
     }
 
     /// <summary>
-    /// The node, or null when it is absent or JSON null (not set). A secret on an allowlisted path cannot be priced, so
-    /// it refuses the payload instead of silently becoming a missing value.
+    /// The node, or null when it is absent or JSON null; the caller decides (an allowlisted member passes an explicit
+    /// null on unchanged). A secret on an allowlisted path cannot be priced, so it refuses the payload instead of
+    /// silently becoming a missing value.
     /// </summary>
     private static JsonNode? Present(JsonNode? node, string at)
     {
@@ -439,9 +478,14 @@ public sealed class PayloadSanitizer : IPayloadSanitizer
 
     private static bool IsSecret(JsonNode node) => node is JsonObject obj && obj.ContainsKey(SecretSignatureKey);
 
-    /// <summary>The stack itself and provider resources (type <c>pulumi:*</c>): never billable, never sent.</summary>
-    private static bool IsPulumiInternalUrn(string urn) =>
-        urn.Split("::")[2].Split('$')[^1].StartsWith("pulumi:", StringComparison.Ordinal);
+    /// <summary>The resource type a URN names: the last segment of its type chain.</summary>
+    private static string UrnType(string urn) => urn.Split("::")[2].Split('$')[^1];
+
+    /// <summary>
+    /// The stack itself and provider resources (type <c>pulumi:*</c>): never billable, never sent. Only called with a
+    /// type that has been checked against the URN.
+    /// </summary>
+    private static bool IsPulumiInternalType(string type) => type.StartsWith("pulumi:", StringComparison.Ordinal);
 
     /// <summary>The allowlisted input paths (for tests that check nothing present on them is ever dropped).</summary>
     internal static IReadOnlyList<string> AllowlistedInputPaths => InputPaths.Select(p => p.Path).ToArray();
