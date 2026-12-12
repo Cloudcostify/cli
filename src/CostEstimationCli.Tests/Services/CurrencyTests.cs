@@ -3,6 +3,7 @@ using System.Text;
 using CostEstimationCli.Configuration;
 using CostEstimationCli.Repositories;
 using CostEstimationCli.Services;
+using CostEstimationCli.Services.Sanitization;
 using FluentAssertions;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
@@ -34,8 +35,8 @@ public class CurrencyTests
     private static ApiRepository Repository(CapturingHandler handler, string? currency, string baseUrl = "http://localhost/api/cost-estimates")
     {
         var settings = Substitute.For<IOptions<CostEstimationSettings>>();
-        settings.Value.Returns(new CostEstimationSettings { BaseUrl = baseUrl, Currency = currency });
-        return new ApiRepository(new HttpClient(handler), settings, Substitute.For<ILogger<ApiRepository>>());
+        settings.Value.Returns(new CostEstimationSettings { BaseUrl = baseUrl, Currency = currency, AllowInsecureLoopbackHttp = true });
+        return new ApiRepository(new HttpClient(handler), settings, Substitute.For<ILogger<ApiRepository>>(), new PayloadSanitizer());
     }
 
     private static string Response(string currency) =>
@@ -106,7 +107,7 @@ public class CurrencyTests
     {
         var handler = new CapturingHandler(Response("DKK"));
 
-        var estimate = await Repository(handler, "DKK").GetCostEstimateAsync("{}");
+        var estimate = await Repository(handler, "DKK").GetCostEstimateAsync("{\"steps\":[]}");
 
         handler.RequestUri!.Query.Should().Be("?currency=DKK");
         estimate.currency.Should().Be("DKK");
@@ -117,7 +118,7 @@ public class CurrencyTests
     {
         var handler = new CapturingHandler(Response("USD"));
 
-        var estimate = await Repository(handler, null).GetCostEstimateAsync("{}");
+        var estimate = await Repository(handler, null).GetCostEstimateAsync("{\"steps\":[]}");
 
         handler.RequestUri!.Query.Should().BeEmpty();
         estimate.currency.Should().Be("USD");
@@ -128,7 +129,7 @@ public class CurrencyTests
     {
         var handler = new CapturingHandler(Response("USD"));
 
-        var act = async () => await Repository(handler, "DKK").GetCostEstimateAsync("{}");
+        var act = async () => await Repository(handler, "DKK").GetCostEstimateAsync("{\"steps\":[]}");
 
         (await act.Should().ThrowAsync<InvalidOperationException>()).Which.Message.Should().Contain("DKK").And.Contain("USD");
     }
@@ -138,7 +139,7 @@ public class CurrencyTests
     {
         var handler = new CapturingHandler("{\"cloudProvider\":\"Azure\",\"aggregateCosts\":{},\"cloudResources\":[]}");
 
-        var act = async () => await Repository(handler, "DKK").GetCostEstimateAsync("{}");
+        var act = async () => await Repository(handler, "DKK").GetCostEstimateAsync("{\"steps\":[]}");
 
         await act.Should().ThrowAsync<InvalidOperationException>();
     }
@@ -148,7 +149,7 @@ public class CurrencyTests
     {
         var handler = new CapturingHandler(Response("EUR"));
 
-        await Repository(handler, "EUR", "http://localhost/api?v=2").GetCostEstimateAsync("{}");
+        await Repository(handler, "EUR", "http://localhost/api?v=2").GetCostEstimateAsync("{\"steps\":[]}");
 
         handler.RequestUri!.Query.Should().Be("?v=2&currency=EUR");
     }

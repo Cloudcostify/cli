@@ -1,6 +1,7 @@
 using System.Net;
 using CostEstimationCli.Configuration;
 using CostEstimationCli.Repositories;
+using CostEstimationCli.Services.Sanitization;
 using FluentAssertions;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
@@ -26,7 +27,7 @@ public class ApiRepositoryTests
     public void Constructor_WithNullHttpClient_ShouldThrowArgumentNullException()
     {
         // Act & Assert
-        var act = () => new ApiRepository(null!, _settings, _logger);
+        var act = () => new ApiRepository(null!, _settings, _logger, new PayloadSanitizer());
         act.Should().Throw<ArgumentNullException>()
             .WithParameterName("httpClient");
     }
@@ -35,7 +36,7 @@ public class ApiRepositoryTests
     public void Constructor_WithNullSettings_ShouldThrowArgumentNullException()
     {
         // Act & Assert
-        var act = () => new ApiRepository(_httpClient, null!, _logger);
+        var act = () => new ApiRepository(_httpClient, null!, _logger, new PayloadSanitizer());
         act.Should().Throw<ArgumentNullException>()
             .WithParameterName("settings");
     }
@@ -44,9 +45,20 @@ public class ApiRepositoryTests
     public void Constructor_WithNullLogger_ShouldThrowArgumentNullException()
     {
         // Act & Assert
-        var act = () => new ApiRepository(_httpClient, _settings, null!);
+        var act = () => new ApiRepository(_httpClient, _settings, null!, new PayloadSanitizer());
         act.Should().Throw<ArgumentNullException>()
             .WithParameterName("logger");
+    }
+
+    [Test]
+    public void Constructor_WithNullSanitizer_ShouldThrowArgumentNullException()
+    {
+        _settings.Value.Returns(new CostEstimationSettings());
+
+        // Act & Assert
+        var act = () => new ApiRepository(_httpClient, _settings, _logger, null!);
+        act.Should().Throw<ArgumentNullException>()
+            .WithParameterName("sanitizer");
     }
 
     [Test]
@@ -59,7 +71,7 @@ public class ApiRepositoryTests
             Authentication = new AuthenticationSettings { Enabled = false }
         });
 
-        var repository = new ApiRepository(_httpClient, _settings, _logger);
+        var repository = new ApiRepository(_httpClient, _settings, _logger, new PayloadSanitizer());
 
         // Act & Assert
         var act = async () => await repository.GetCostEstimateAsync("");
@@ -77,30 +89,12 @@ public class ApiRepositoryTests
             Authentication = new AuthenticationSettings { Enabled = false }
         });
 
-        var repository = new ApiRepository(_httpClient, _settings, _logger);
+        var repository = new ApiRepository(_httpClient, _settings, _logger, new PayloadSanitizer());
 
         // Act & Assert
         var act = async () => await repository.GetCostEstimateAsync("{\"test\": \"data\"}");
         await act.Should().ThrowAsync<InvalidOperationException>()
             .WithMessage("*Base URL*");
-    }
-
-    [Test]
-    public async Task ValidateLicenseAsync_WithEmptyApiKey_ShouldThrowArgumentException()
-    {
-        // Arrange
-        _settings.Value.Returns(new CostEstimationSettings
-        {
-            BaseUrl = "http://localhost",
-            Authentication = new AuthenticationSettings { Enabled = false }
-        });
-
-        var repository = new ApiRepository(_httpClient, _settings, _logger);
-
-        // Act & Assert
-        var act = async () => await repository.ValidateLicenseAsync("");
-        await act.Should().ThrowAsync<ArgumentException>()
-            .WithParameterName("apiKey");
     }
 
     [Test]
@@ -115,8 +109,8 @@ public class ApiRepositoryTests
             Authentication = new AuthenticationSettings { Enabled = true }
         });
 
-        var repository = new ApiRepository(client, _settings, _logger);
-        var act = async () => await repository.GetCostEstimateAsync("{}");
+        var repository = new ApiRepository(client, _settings, _logger, new PayloadSanitizer());
+        var act = async () => await repository.GetCostEstimateAsync("{\"steps\":[]}");
 
         await act.Should().ThrowAsync<HttpRequestException>();
         handler.RequestUri.Should().Be("https://api.cloudcostify.io/costestimation/costestimate");

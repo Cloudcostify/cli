@@ -43,6 +43,17 @@ jobs:
     - name: Pack CLI tool
       run: dotnet pack src/CostEstimationCli/CostEstimationCli.csproj --configuration Release --no-build --output ./artifacts/nupkg
 
+    - name: Verify package contents
+      run: |
+        pkg=$(ls ./artifacts/nupkg/*.nupkg)
+        unzip -Z1 "$pkg" > package-contents.txt
+        grep -qx 'tools/net10.0/any/cloudcostify.dll' package-contents.txt || { echo "::error::cloudcostify.dll missing from the package"; exit 1; }
+        if grep -E 'appsettings\.Development\.json|/pulumi(\.dll|\.exe|\.deps\.json|\.runtimeconfig\.json)?$|Pulumi\.Automation|/Grpc\.|CostEstimationCli\.Tests' package-contents.txt; then
+          echo "::error::development settings or test-only files are in the package"
+          exit 1
+        fi
+        echo "Package contents verified ($(wc -l < package-contents.txt) entries)"
+
     - name: Upload test results
       uses: actions/upload-artifact@v4
       if: always() && !env.ACT
@@ -59,16 +70,6 @@ jobs:
         path: src/CostEstimationCli.Tests/TestResults/*.cobertura.xml
         if-no-files-found: error
 
-    - name: Publish build artifacts
-      uses: actions/upload-artifact@v4
-      if: success() && !env.ACT
-      with:
-        name: build-artifacts
-        path: |
-          **/bin/Release/**
-          ./artifacts/nupkg/**
-          !**/bin/Release/**/ref/**
-          !**/bin/Release/**/*.pdb
 
   cli-smoke-test:
     name: CLI Smoke Test
