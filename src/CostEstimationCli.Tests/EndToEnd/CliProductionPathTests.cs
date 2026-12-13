@@ -209,7 +209,7 @@ public class CliProductionPathTests
             AssertClean(run.Requests[0].Body);
             var sent = JsonNode.Parse(run.Requests[0].Body)!;
             var resources = sent["deployment"]!["resources"]!.AsArray();
-            resources.Should().HaveCount(3, "stack and provider resources are dropped; unpriced providers keep urn and type only");
+            resources.Should().HaveCount(3, "stack and provider resources are dropped; other providers keep urn and type only");
             resources[0]!["inputs"]!["hardwareProfile"]!["vmSize"]!.GetValue<string>().Should().Be("Standard_D2s_v5");
             resources[0]!["inputs"]!["location"]!.GetValue<string>().Should().Be("West Europe");
             resources[1]!.AsObject().Select(p => p.Key).Should().BeEquivalentTo(["urn", "type", "custom"]);
