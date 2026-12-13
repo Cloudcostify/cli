@@ -133,6 +133,11 @@ public sealed class PulumiCliStackExporter : IPulumiStackExporter
         }
     }
 
+    // HTTP 401 only as a status: "[401]", "HTTP 401", "status 401", "status code: 401", "status=401" or "401 unauthorized".
+    // A 401 inside an ID, address, number or path is not a status code.
+    private static readonly Regex Http401 = new(@"\[401\]|\b(?:http|status(?: code)?)\s*[:=]?\s*401\b|\b401 unauthorized\b",
+        RegexOptions.CultureInvariant);
+
     /// <summary>
     /// Maps pulumi's error output to a failure kind. The output itself is only inspected here and then discarded: it is
     /// never put into an exception, a log line or the console.
@@ -143,7 +148,7 @@ public sealed class PulumiCliStackExporter : IPulumiStackExporter
         if (text.Contains("no stack named") || (text.Contains("stack") && text.Contains("not found")))
             return PulumiExportFailure.StackNotFound;
         if (text.Contains("pulumi login") || text.Contains("not logged in") || text.Contains("pulumi_access_token")
-            || text.Contains("401") || text.Contains("unauthorized"))
+            || Http401.IsMatch(text) || text.Contains("unauthorized"))
             return PulumiExportFailure.NotLoggedIn;
         if (text.Contains("passphrase") || text.Contains("secrets manager") || text.Contains("secrets provider"))
             return PulumiExportFailure.SecretsProviderUnavailable;
