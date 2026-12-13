@@ -4,7 +4,7 @@ Kør CLI'en i demo mode uden Pulumi setup:
 
 ## Step 1: Naviger til mappen
 ```bash
-cd D:\Development\Business-Projects\Cloudcostify\Public\cli
+cd cli
 ```
 
 ## Step 2: Kør CLI'en

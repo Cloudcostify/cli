@@ -13,9 +13,8 @@ namespace CostEstimationCli.Services.Sanitization;
 /// <remarks>
 /// The structural allowlist is the control. Rules, applied in this order:
 /// <list type="number">
-/// <item>Only listed input paths are copied. Everything off the list is dropped; the API does not read it, so
-/// dropping it cannot change an estimate (verified by response parity over the API's regression cases).</item>
-/// <item>Nothing the API needs is ever dropped silently. A potentially billable resource with an invalid identity
+/// <item>Only listed input paths are copied. Everything off the list is dropped.</item>
+/// <item>Nothing on the list is ever dropped silently. A potentially billable resource with an invalid identity
 /// (URN, type, ID) or structure, and any value on a listed path that is a Pulumi secret or does not match its type
 /// (token, region, resource path, bounded number, bool, list), refuses the whole payload with
 /// <see cref="RefusedPricingInputException"/>: no partial estimate is shown. A resource's identity must be consistent:
@@ -25,16 +24,15 @@ namespace CostEstimationCli.Services.Sanitization;
 /// placeholder are both passed on unchanged, exactly as the raw payload carried them; an absent field stays absent.
 /// (A null element inside a list, and a null <c>id</c>, <c>custom</c> or <c>inputs</c>, are not values on an allowlisted
 /// path: the first refuses, the others count as absent.)</item>
-/// <item>Resources of providers the API does not price keep only urn, type and custom, so the API reports them as
-/// unsupported. The stack and provider resources (type <c>pulumi:*</c>) are never billable and are left out.</item>
+/// <item>Resources of other providers keep only urn, type and custom. The stack and provider resources (type
+/// <c>pulumi:*</c>) are never billable and are left out.</item>
 /// <item>Payloads of any other shape are refused before a request is made.</item>
 /// <item>Defense in depth only: every string that is sent is also checked against known secret shapes (token prefixes,
 /// JWTs, connection-string keys, PEM headers, long high-entropy strings). A hit refuses the payload; the error names
 /// the JSON path, never the value. The allowlist, not this heuristic, is what keeps secrets out.</item>
 /// </list>
-/// The list is data, not pricing logic: it names only the input paths the estimation API reads (verified against the
-/// API's code and its response parity), so free-text fields the API ignores, such as image publisher, image version
-/// or Kubernetes version, are not sent. Paths are exact, so a dangerous sibling such as
+/// The list is data, not pricing logic: it names only the input paths an estimate request needs, so other fields,
+/// including free text, are not sent. Paths are exact, so a dangerous sibling such as
 /// <c>template.containers[].env</c> next to <c>template.containers[].resources.cpu</c> is never copied.
 /// </remarks>
 public sealed class PayloadSanitizer : IPayloadSanitizer
@@ -102,7 +100,7 @@ public sealed class PayloadSanitizer : IPayloadSanitizer
         ("loadBalancingRules", Kind.CountOnly), ("outboundRules", Kind.CountOnly),
         ("serviceEndpoints[].service", Kind.Token), ("privateLinkServiceConnections[].groupIds", Kind.Token),
 
-        // Container Apps.
+        // Container workloads.
         ("vnetConfiguration.infrastructureSubnetId", Kind.ResourcePath), ("vnetConfiguration.internal", Kind.Bool),
         ("plannedMaintenanceEnabled", Kind.Bool), ("workloadProfiles[].workloadProfileType", Kind.Token),
         ("privateEndpointConnections", Kind.CountOnly), ("workloadProfileName", Kind.Token),
@@ -117,18 +115,18 @@ public sealed class PayloadSanitizer : IPayloadSanitizer
         // Storage.
         ("accessTier", Kind.Token), ("kind", Kind.Token),
 
-        // Databricks Lakebase.
+        // Managed databases.
         ("projectId", Kind.Token), ("name", Kind.Token), ("parent", Kind.ResourcePath), ("branchId", Kind.Token),
         ("endpointId", Kind.Token), ("databaseId", Kind.Token), ("providerConfig.workspaceId", Kind.ResourcePath),
         ("autoscaling.minCu", Kind.Number), ("autoscaling.maxCu", Kind.Number),
         ("autoscaling.suspendAfterMinutes", Kind.Number),
         ("spec.disabled", Kind.Bool), ("spec.group.min", Kind.Number), ("spec.group.max", Kind.Number),
-        .. LakebaseEndpointSettings("spec"), .. LakebaseEndpointSettings("spec.defaultEndpointSettings"),
-        .. LakebaseEndpointSettings("initialEndpointSpec"),
+        .. EndpointSettings("spec"), .. EndpointSettings("spec.defaultEndpointSettings"),
+        .. EndpointSettings("initialEndpointSpec"),
         ("initialEndpointSpec.group.min", Kind.Number), ("initialEndpointSpec.group.max", Kind.Number)
     ];
 
-    private static IEnumerable<(string, Kind)> LakebaseEndpointSettings(string prefix) =>
+    private static IEnumerable<(string, Kind)> EndpointSettings(string prefix) =>
     [
         ($"{prefix}.autoscalingLimitMinCu", Kind.Number), ($"{prefix}.autoscalingLimitMaxCu", Kind.Number),
         ($"{prefix}.noSuspension", Kind.Bool), ($"{prefix}.suspendTimeoutDuration", Kind.Token)
@@ -142,7 +140,7 @@ public sealed class PayloadSanitizer : IPayloadSanitizer
     private static readonly Regex TypeShape = new("^[A-Za-z0-9][A-Za-z0-9:/._-]{0,199}\\z", RegexOptions.CultureInvariant);
     private static readonly Regex GuidShape = new("^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\\z", RegexOptions.CultureInvariant);
     private static readonly Regex ArmIdShape = new("^/subscriptions/[^/]+(/[^/]+)*\\z", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
-    private static readonly Regex LakebaseIdShape = new("^projects/[^/]+(/[^/]+)*\\z", RegexOptions.CultureInvariant);
+    private static readonly Regex ProjectPathShape = new("^projects/[^/]+(/[^/]+)*\\z", RegexOptions.CultureInvariant);
 
     private static readonly Regex SecretShape = new(
         "^(gh[pousr]_|github_pat_|glpat-|xox[abprs]-|AKIA|ASIA|sk-|sk_live_|rk_live_|AIza|cc_live_|cc_test_)"
@@ -297,8 +295,7 @@ public sealed class PayloadSanitizer : IPayloadSanitizer
                 ? value.GetValueKind() == JsonValueKind.True
                 : throw new RefusedPricingInputException($"{at}.custom", "is not a boolean");
 
-        // Providers the API does not price keep only their identity; the API reports them as unsupported (visible,
-        // never silently priced at zero). Their inputs are not read by the API, so nothing of them is sent.
+        // Resources of other providers keep only their identity; none of their inputs are sent.
         if (!PricedProviderPrefixes.Any(prefix => type.StartsWith(prefix, StringComparison.Ordinal)))
             return projected;
 
@@ -325,8 +322,8 @@ public sealed class PayloadSanitizer : IPayloadSanitizer
             var path = $"{at}.{key}";
             if (Present(source[key], path) is not { } value)
             {
-                // Explicit JSON null is passed on unchanged, so the API sees what the raw payload carried; an absent
-                // field stays absent.
+                // Explicit JSON null is passed on unchanged, exactly as the raw payload carried it; an absent field
+                // stays absent.
                 if (source.ContainsKey(key))
                     result[key] = null;
                 continue;
@@ -450,7 +447,7 @@ public sealed class PayloadSanitizer : IPayloadSanitizer
     {
         // Long strings in a key alphabet that mix upper case, lower case and digits and carry high entropy. Resource
         // paths are exempt as a whole: they are long and mixed-case by nature; their segments are checked one by one.
-        if (text.Length < 32 || ArmIdShape.IsMatch(text) || LakebaseIdShape.IsMatch(text) || !KeyAlphabet.IsMatch(text))
+        if (text.Length < 32 || ArmIdShape.IsMatch(text) || ProjectPathShape.IsMatch(text) || !KeyAlphabet.IsMatch(text))
             return false;
         if (!text.Any(char.IsAsciiLetterUpper) || !text.Any(char.IsAsciiLetterLower) || !text.Any(char.IsAsciiDigit))
             return false;

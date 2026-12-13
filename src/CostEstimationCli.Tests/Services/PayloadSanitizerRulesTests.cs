@@ -318,7 +318,7 @@ public class PayloadSanitizerRulesTests
         var sent = Sent(Export(Inputs("{\"anything\":{\"nested\":[1,\"x\"]},\"length\":\"not-a-number\"}").AsObject(),
             type: "random:index/randomPassword:RandomPassword", urn: "urn:pulumi:dev::proj::random:index/randomPassword:RandomPassword::pw"));
 
-        sent.Select(p => p.Key).Should().BeEquivalentTo(["urn", "type", "custom"], "the API never reads their inputs");
+        sent.Select(p => p.Key).Should().BeEquivalentTo(["urn", "type", "custom"], "other providers are sent by identity only");
     }
 
     /// <summary>Every allowlisted path, with a valid value of its kind.</summary>
