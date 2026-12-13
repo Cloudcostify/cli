@@ -6,7 +6,7 @@ Demo mode allows you to run the CLI without a real Pulumi project or API credent
 
 ### Option 1: Using appsettings.Development.json (Nemmeste!)
 
-The repo includes `src/CostEstimationCli/appsettings.Development.json` with demo mode pre-configured:
+The repo includes `src/CostEstimationCli/appsettings.Development.json` with demo mode pre-configured. It is only loaded when `DOTNET_ENVIRONMENT=Development` (set for `dotnet run` by `Properties/launchSettings.json`) and is never part of a published binary or the tool package:
 
 ```json
 {

@@ -17,6 +17,14 @@
 
   <ItemGroup>
     <ProjectReference Include="..\CostEstimationCli\CostEstimationCli.csproj" />
+    <!-- Built before the tests but NOT copied next to them: the end-to-end tests put it first on PATH explicitly. -->
+    <ProjectReference Include="..\CostEstimationCli.Tests.FakePulumi\CostEstimationCli.Tests.FakePulumi.csproj" ReferenceOutputAssembly="false" Private="false" />
   </ItemGroup>
 
+  <ItemGroup>
+    <AssemblyAttribute Include="System.Reflection.AssemblyMetadataAttribute">
+      <_Parameter1>FakePulumiDirectory</_Parameter1>
+      <_Parameter2>$(MSBuildThisFileDirectory)../CostEstimationCli.Tests.FakePulumi/bin/$(Configuration)/net10.0/</_Parameter2>
+    </AssemblyAttribute>
+  </ItemGroup>
 </Project>

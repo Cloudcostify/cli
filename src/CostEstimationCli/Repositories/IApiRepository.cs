@@ -16,7 +16,8 @@ public interface IApiRepository
     Task<CostEstimateResponseModel> GetCostEstimateAsync(string pulumiPreviewJson, CancellationToken cancellationToken = default);
 
     /// <summary>
-    /// Validates the license/API key
+    /// Validates a license (API key) against the API. Reserved for future use: the CLI flow does not call it yet.
+    /// The key is sent only in the <c>X-API-Key</c> header, never in the URL, and is never logged or echoed in errors.
     /// </summary>
     /// <param name="apiKey">API key to validate</param>
     /// <param name="cancellationToken">Cancellation token</param>

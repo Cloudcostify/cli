@@ -8,6 +8,12 @@ public class CostEstimationSettings
     public const string SectionName = "CostEstimation";
 
     public string BaseUrl { get; set; } = string.Empty;
+
+    /// <summary>
+    /// Local development and tests only: allow plain HTTP when the base URL is a loopback host. Never set it for a real
+    /// API; HTTPS is required everywhere else (see <see cref="ApiEndpoint"/>).
+    /// </summary>
+    public bool AllowInsecureLoopbackHttp { get; set; }
     public string ApiKey { get; set; } = string.Empty;
 
     /// <summary>
